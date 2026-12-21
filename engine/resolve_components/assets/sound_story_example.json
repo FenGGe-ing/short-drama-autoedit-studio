@@ -1,0 +1,54 @@
+{
+  "_example_note": "Synthetic structural fixture only. Paths are placeholders; no source was viewed or heard. The sound validator can check this example; resolve_edit build needs real media and honest observed evidence.",
+  "schema_version": 1,
+  "script_title": "Synthetic Sound Example",
+  "project": "Synthetic Sound Example",
+  "episode": "12",
+  "timeline": "12",
+  "fps": 25,
+  "width": 1080,
+  "height": 1920,
+  "duration": 100,
+  "video": [
+    {"path": "fixture/story.mp4", "in": 0, "out": 100, "source_fps": 25, "at": 0, "track": 1}
+  ],
+  "audio": [
+    {"path": "fixture/story.mp4", "in": 0, "out": 100, "source_fps": 25, "at": 0, "track": 1, "role": "original"},
+    {"path": "fixture/joy.wav", "in": 0, "out": 50, "source_fps": 25, "at": 0, "track": 2, "role": "music", "cue_id": "music_joy", "fade_out": 5},
+    {"path": "fixture/tension.wav", "in": 0, "out": 50, "source_fps": 25, "at": 50, "track": 3, "role": "music", "cue_id": "music_tension", "fade_in": 5},
+    {"path": "fixture/light_tap.wav", "in": 0, "out": 20, "source_fps": 25, "at": 47, "track": 4, "role": "sfx", "cue_id": "cough_tap", "source_hit_frame": 3}
+  ],
+  "subtitles": [],
+  "sound_story": {
+    "schema_version": 1,
+    "phase": "executable",
+    "story_end": 100,
+    "mix_measurements": [
+      {"beat_id": "pleasant", "status": "unverified", "reason": "Synthetic fixture has no actual local mix or measured role peaks"},
+      {"beat_id": "discomfort", "status": "unverified", "reason": "Synthetic fixture has no actual local mix or measured role peaks"}
+    ],
+    "evidence": [
+      {"id": "script", "type": "script", "source": "fixture/script.txt:1-2", "observation": "Invented fixture: pleasant talk followed by sudden discomfort", "review_status": "synthetic_fixture"},
+      {"id": "picture", "type": "frame", "source": "fixture/story.mp4 frames 0-99", "observation": "Invented fixture boundary at frame 50; no real image was inspected", "review_status": "synthetic_fixture"},
+      {"id": "sound", "type": "listening", "source": "fixture/light_tap.wav", "observation": "Invented fixture principal hit at source frame 3; not a listening claim", "review_status": "synthetic_fixture"}
+    ],
+    "beats": [
+      {"id": "pleasant", "start": 0, "end": 50, "state": "joy", "story": "Invented pleasant conversation", "audience_emotion": "Relaxed", "evidence_refs": ["script", "picture"], "arrangement": "score", "music_cue_ids": ["music_joy"], "reason": "Use a light opening mood"},
+      {"id": "discomfort", "start": 50, "end": 100, "state": "unease", "story": "Invented cough and discomfort", "audience_emotion": "Notice the concern before any explanation", "evidence_refs": ["script", "picture"], "arrangement": "score", "music_cue_ids": ["music_tension"], "reason": "The discomfort changes the scene mood"}
+    ],
+    "transitions": [
+      {"from_beat": "pleasant", "to_beat": "discomfort", "at": 50, "response": "replace", "reason": "Switch on the earliest observed discomfort, not a later spoken explanation", "evidence_refs": ["script", "picture"]}
+    ],
+    "cues": [
+      {"cue_id": "music_joy", "role": "music", "mood": "joy", "audition_status": "unverified", "evidence_refs": ["script"]},
+      {"cue_id": "music_tension", "role": "music", "mood": "unease", "audition_status": "unverified", "evidence_refs": ["script"]},
+      {"cue_id": "cough_tap", "role": "sfx", "audition_status": "unverified", "evidence_refs": ["picture"], "hit_evidence_refs": ["sound"]}
+    ],
+    "events": [
+      {"id": "first_discomfort", "kind": "symptom_reveal", "at": 50, "salience": "major", "mandatory_sfx": false, "decision": "add", "reason": "This invented cough changes the story expectation; ordinary coughs do not automatically need suspense effects", "evidence_refs": ["script", "picture"], "cue_ids": ["cough_tap"]}
+    ],
+    "source_review": [
+      {"video_index": 0, "event_scan_complete": true, "picture_review": "not_reviewed", "audio_review": "not_reviewed", "dialogue_status": "present", "embedded_music": {"status": "unknown"}, "result": "events_found", "event_ids": ["first_discomfort"], "evidence_refs": ["picture"], "observation": "Synthetic fixture describes an event scan for mood shifts, reveal, action and reaction; no real source was viewed or heard and no real-media completeness is claimed"}
+    ]
+  }
+}

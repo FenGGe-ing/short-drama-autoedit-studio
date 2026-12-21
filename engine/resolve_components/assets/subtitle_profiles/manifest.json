@@ -1,0 +1,123 @@
+{
+  "schema_version": 1,
+  "updated_date": "2026-10-26",
+  "purpose": "Domestic/overseas subtitle templates and historical sample evidence. Recorded EP/revision timeline names and render passes do not define new project naming or prove this candidate/new episodes passed. Current native-API-only, original script project name and pure episode-number timeline/root-bin contract is in the active SKILL. This manifest is not proof the engine consumes every field.",
+  "routing": {
+    "allowed_profiles": [
+      "domestic",
+      "overseas"
+    ],
+    "precedence": [
+      "explicit_current_user_or_project_configuration",
+      "project_specific_preset_with_evidence",
+      "script_target_subtitle_language_and_delivery_evidence"
+    ],
+    "ambiguous": "Select the best-supported profile automatically and flag for post-review; never infer solely from a folder name.",
+    "missing_exact_font": "Automatically prepare exact bundled font for the Windows user. Preserve conflicts and block on setup failure; no silent substitution. Native rendering owns actual font recognition.",
+    "bundled_defaults": "assets/bundled/manifest.json; automatic selected-profile DRT/preset/font/tail defaults with task-bound hashes; explicit configured resources remain explicit.",
+    "preset_import": "Packaged native DRT carries editable subtitle style; no separate user preset import or bitmap subtitle replacement is required."
+  },
+  "template_provenance": "Initial candidates used offline internal DRT/QVariantMap conversion. Shipped DRT files were then officially imported and natively exported by Resolve; style payload and other track fields were checked. This is not an official subtitle-setting API.",
+  "profiles": {
+    "domestic": {
+      "display_name": "国内近期常见样式",
+      "status": "native_template_single_line_render_verified",
+      "production_eligible": true,
+      "template_file": "domestic_native_v002.drt",
+      "template_sha256": "e916d81792498b083db74ccc9d609e43005c2296ac60c2b3795dc7dac1e3421e",
+      "source_preset_file": "domestic_source.preset",
+      "source_preset_sha256": "8778c3c1b2a1a7ee7f0de910b9343cdc5da783ee689036919da8a93a1e73d4e5",
+      "style_payload_sha256": "2cc1fb8384700cdfbc84dee993b2bed7fda202b96691dc1d0d64f381bc6aa299",
+      "fields_blob_sha256": "ca3b751eae8c391261de8d8ab4bd20d33f23488e29babe3f8bf840d576374a4c",
+      "identical_source_file_count": 29,
+      "font_string": "思源黑体 CN Normal,9,-1,5,127,0,0,0,0,0,Regular",
+      "font_dependency_id": "source_han_sans_cn_normal_v1",
+      "validated_empty_tracks": {
+        "video": 1,
+        "audio": 1,
+        "subtitle": 1,
+        "all_items": 0
+      },
+      "validation": {
+        "native_import_and_export": true,
+        "payload_matches_source_preset": true,
+        "fields_blob_matches_offline_candidate": true,
+        "render_visual_approved": true,
+        "independent_delivery_restore": true,
+        "full_episode_render_verified": true,
+        "independent_delivery_restore_status": "passed_v010_same_machine_independent_copy_decoded_render_equivalence",
+        "template_style_render_verified": true,
+        "current_max_lines_policy_render_verified": true,
+        "single_line_qa_status": "passed"
+      },
+      "max_lines": 1,
+      "line_policy_validation": {
+        "status": "passed",
+        "max_lines": 1,
+        "new_revision_id": "EP33_v001/work/v010",
+        "current_revision_conformance": true,
+        "v009_conformance": false,
+        "caption_count": 29,
+        "joined_original_double_line_captions": 8,
+        "timing_splits_required": false,
+        "note": "Final written QA passed with no issues: all 29 representative frames single-line; only eight existing line breaks removed, preserving timing, semantic text, native font/size/scale. Independent restored native render also passed."
+      }
+    },
+    "overseas": {
+      "display_name": "海外 NetShot 样式",
+      "status": "native_template_render_probe_verified",
+      "production_eligible": true,
+      "template_file": "overseas_native_v002.drt",
+      "template_sha256": "3a866aea36eccef046106e9e89770a1915dc4cb79aee5970ca423dedbb3af8fd",
+      "source_preset_file": "overseas_source.preset",
+      "source_preset_sha256": "86cb94bd12915b861e5501a86d7ae9ebfc9f82a5e676ad8ab57b3e0b75c2462c",
+      "style_payload_sha256": "8d73d356a5785081db2e8521efcec21b1a5d6d757d6b9411e864cffe0b3b2e4a",
+      "fields_blob_sha256": "b20bcd79f4cad818eefbbeeb12c0916c05ebdd44529c2cc81a926cd4bcca8d85",
+      "identical_source_file_count": 49,
+      "font_string": "Noto Sans SC Medium,9,-1,5,127,0,0,0,0,0,Bold",
+      "font_dependency_id": "noto_sans_sc_vf_2_04",
+      "validated_empty_tracks": {
+        "video": 1,
+        "audio": 1,
+        "subtitle": 1,
+        "all_items": 0
+      },
+      "validation": {
+        "native_import_and_export": true,
+        "payload_matches_source_preset": true,
+        "fields_blob_matches_offline_candidate": true,
+        "render_visual_approved": true,
+        "independent_delivery_restore": false,
+        "render_probe_verified": true,
+        "full_episode_render_verified": false,
+        "independent_delivery_restore_status": "not_tested"
+      },
+      "max_lines": 2,
+      "line_policy_validation": {
+        "status": "two_caption_probe_verified_full_episode_untested",
+        "max_lines": 2,
+        "visual_probe_verified": true,
+        "full_episode_verified": false
+      }
+    }
+  },
+  "font_dependencies_file": "font_dependencies.json",
+  "font_binaries_bundled": false,
+  "production_eligible_meaning": "The unchanged native style template may be selected for editing. This flag does not certify current maximum-line-count compliance, a revised episode, story/audio quality, package restoration, or another machine font environment. Domestic v009 evidence is historical and superseded by the single-line requirement.",
+  "line_policy": {
+    "source": "explicit_current_user_requirement",
+    "domestic_max_lines": 1,
+    "overseas_max_lines": 2,
+    "preserve_template_font_size_scale": true,
+    "merge_if_fits": "Merge original line breaks when the unchanged style accommodates the whole text on one line.",
+    "split_if_overwidth": "Use actual audio or existing word-level timestamps plus semantic boundaries to create consecutive single-line captions.",
+    "forbidden": [
+      "font_size_reduction_to_fit",
+      "overall_scale_reduction_to_fit",
+      "font_substitution_to_fit",
+      "text_deletion",
+      "equal_time_splitting_without_audio_evidence"
+    ],
+    "render_required_to_detect_auto_wrap": true
+  }
+}

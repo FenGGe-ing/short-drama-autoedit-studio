@@ -1,0 +1,511 @@
+@import "tailwindcss";
+@import "./tokens.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background-color: transparent;
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    user-select: none;
+  }
+
+  /* Standalone preview with both bright and dark areas behind the glass. */
+  html[data-preview-backdrop="true"] body {
+    background:
+      linear-gradient(90deg, #f8fafc 0%, #f8fafc 30%, transparent 30.2%, transparent 66%, #11131a 66.2%, #11131a 100%),
+      radial-gradient(50% 60% at 48% 50%, #38bdf8 0%, #0284c7 52%, #1e3a8a 100%);
+  }
+
+  html[data-preview-backdrop="true"] .window-glass-plate {
+    backdrop-filter: blur(23px) saturate(215%);
+  }
+
+  input,
+  textarea,
+  [data-selectable="true"] {
+    user-select: text;
+  }
+
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
+}
+
+/* === L0 Full-Bleed Native Live-Acrylic Window Shell (Zero white outer border, native DWM shadow) === */
+.window-viewport {
+  position: relative;
+  height: 100vh;
+  width: 100vw;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+.window-shell {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  border-radius: var(--shell-radius);
+  background: transparent;
+  border: none;
+  box-shadow: var(--shell-rim);
+  overflow: hidden;
+  isolation: isolate;
+  transition: color 240ms ease;
+}
+
+:root[data-maximized="true"] .window-shell {
+  box-shadow: none;
+}
+
+/* Bridge the gaps between the rounded corners and the straight resize edges. */
+.window-resize-handle {
+  --corner-hit-size: 20px;
+  --close-corner-hit-size: 8px;
+  --corner-hit-gap: calc(var(--corner-hit-size) - var(--shell-radius));
+  --close-corner-hit-gap: calc(var(--close-corner-hit-size) - var(--shell-radius));
+}
+
+.window-resize-handle:is([data-resize-edge="n"], [data-resize-edge="s"], [data-resize-edge="w"], [data-resize-edge="e"])::before {
+  position: absolute;
+  content: "";
+  inset: var(--edge-hit-inset);
+}
+
+.window-resize-handle[data-resize-edge="n"] {
+  --edge-hit-inset: 0 var(--close-corner-hit-gap) 0 var(--corner-hit-gap);
+}
+
+.window-resize-handle[data-resize-edge="s"] {
+  --edge-hit-inset: 0 var(--corner-hit-gap);
+}
+
+.window-resize-handle[data-resize-edge="w"] {
+  --edge-hit-inset: var(--corner-hit-gap) 0;
+}
+
+.window-resize-handle[data-resize-edge="e"] {
+  --edge-hit-inset: var(--close-corner-hit-gap) 0 var(--corner-hit-gap);
+}
+
+/* Translucent tint and grain over the window backdrop. */
+.liquid-tint-layer {
+  position: absolute;
+  inset: 0;
+  background-color: var(--canvas-tint);
+  /* A quiet grid and washes inside the window give the kit a real DOM surface
+     to refract over the independently composited desktop. */
+  background-image:
+    linear-gradient(to right, var(--optical-rule) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--optical-rule) 1px, transparent 1px),
+    radial-gradient(ellipse at 6% 85%, var(--optical-cool), transparent 58%),
+    radial-gradient(ellipse at 94% 8%, var(--optical-warm), transparent 54%);
+  background-size: 44px 44px, 44px 44px, 100% 100%, 100% 100%;
+  transition: background-color 280ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.glass-noise {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  opacity: var(--noise-opacity);
+  mix-blend-mode: overlay;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.88' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+  background-size: 160px 160px;
+}
+
+.glass-sidebar,
+.glass-titlebar {
+  --text-muted: var(--text-secondary);
+  transition: background 280ms ease, border-color 240ms ease;
+}
+
+.glass-sidebar {
+  background: linear-gradient(var(--glass-chrome) 232px, var(--glass-sidebar) 336px);
+  border-right: 1px solid var(--border-divider);
+}
+
+.glass-titlebar {
+  background: var(--glass-chrome);
+  border-bottom: 1px solid var(--border-divider);
+}
+
+.window-caption-slot {
+  --caption-hover: rgb(15 23 42 / 9%);
+  --caption-press: rgb(15 23 42 / 16%);
+  --studio-lens-opacity: 0;
+}
+
+.dark .window-caption-slot {
+  --caption-hover: rgb(255 255 255 / 12%);
+  --caption-press: rgb(255 255 255 / 19%);
+}
+
+.window-caption-slot[data-close] {
+  --caption-hover: #c42b1c;
+  --caption-press: #a32419;
+  --caption-hover-ink: white;
+}
+
+.window-caption-slot:has(> button:is(:hover, :focus-visible, :active)) {
+  --caption-fill: var(--caption-hover);
+  --caption-ink: var(--caption-hover-ink, var(--text-primary));
+  --studio-lens-opacity: .25;
+}
+
+.window-caption-slot:has(> button:active) {
+  --caption-fill: var(--caption-press);
+  --studio-lens-opacity: .42;
+}
+
+/* After GlassButton starts drawing, its host clears its CSS fill. Keep the
+   Windows highlight beneath the lens and the hit area fixed during its spring. */
+.window-caption-slot:has(> [data-glass-ready]),
+.window-caption-slot > button {
+  background-color: var(--caption-fill, transparent);
+}
+
+.window-caption-slot > button {
+  color: var(--caption-ink, var(--text-primary));
+}
+
+.window-caption-slot > button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -5px;
+}
+
+.window-caption-slot canvas {
+  opacity: var(--studio-lens-opacity);
+  transition: opacity 140ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .window-caption-slot canvas { transition: none; }
+}
+
+.glass-canvas {
+  background: linear-gradient(var(--glass-chrome) 70px, transparent 140px);
+}
+
+
+[data-studio-card] > canvas,
+[data-studio-card] > span[aria-hidden]:first-of-type {
+  margin-block: 0;
+}
+
+/* A web lens can sample the application's DOM. Its WebGL texture is opaque
+   where the native blur sits below WebView2, so mix that painted face with it. */
+html[data-native-host] [data-glass-host][data-glass-tone] > canvas {
+  opacity: var(--studio-lens-opacity, .89);
+}
+html[data-native-host] [data-studio-card][data-glass-tone] > canvas {
+  opacity: .74;
+}
+html[data-native-host].dark [data-studio-card][data-glass-tone] > canvas {
+  opacity: .78;
+}
+
+/* Portals and fixed controls own their entire surface, including before first paint.
+   The matching Vite adapter keeps data-glass-skip hosts out of WebGL sampling. */
+.studio-sheet,
+.studio-dialog,
+.studio-tooltip,
+.studio-log-jump,
+.studio-toaster [data-glass-toast],
+[data-studio-card="floating"] {
+  background: var(--glass-card-elevated), var(--panel-base);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  backdrop-filter: none;
+  box-shadow: var(--floating-highlight), var(--shadow-floating);
+}
+
+.studio-sheet button[data-glass-host] {
+  background: var(--panel-button);
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  box-shadow: var(--inner-highlight), var(--shadow-pill);
+}
+
+[data-glass-skip] [data-glass-host] {
+  backdrop-filter: none;
+}
+
+.studio-sheet button[data-glass-host]:enabled:hover,
+.studio-log-jump:enabled:hover {
+  background: linear-gradient(var(--surface-hover), var(--surface-hover)), var(--panel-button);
+}
+
+.studio-sheet button[data-glass-host]:focus-visible,
+.studio-log-jump:focus-visible {
+  outline: 2px solid var(--status-running);
+  outline-offset: 1px;
+}
+
+/* The fallback list uses the window theme even if the opening lens sampled a different tone. */
+html[data-theme] [data-glass-popup][data-glass-off] {
+  background: var(--panel-base);
+  backdrop-filter: none;
+}
+[data-glass-popup][data-glass-off] [role="option"] {
+  color: var(--text-primary);
+}
+[data-glass-popup] [role="option"] {
+  height: 34px;
+  font-size: 13px;
+}
+
+/* The kit sizes the visible canvas when its WebGL switch renderer starts.
+   Before that, or on a machine without WebGL2, paint the same semantic button. */
+.studio-switch [role="switch"]:not(:has(> canvas[width][height])) {
+  background-color: var(--switch-track-off);
+  box-shadow: inset 0 0 0 1px var(--switch-track-off-border);
+}
+.studio-switch [role="switch"]:not(:has(> canvas[width][height]))::after {
+  content: "";
+  position: absolute;
+  inset-block: 2px;
+  inset-inline-start: 2px;
+  width: 59%;
+  border-radius: 999px;
+  background-color: #fff;
+  box-shadow: var(--switch-thumb-shadow);
+  pointer-events: none;
+}
+.studio-switch [role="switch"][aria-checked="true"]:not(:has(> canvas[width][height])) {
+  background-color: #007aff;
+}
+.studio-switch [role="switch"][aria-checked="true"]:not(:has(> canvas[width][height]))::after {
+  inset-inline-start: auto;
+  inset-inline-end: 2px;
+}
+
+/* === L5 High-Legibility Tactile Wells (Inputs, Episode Rows, Log Terminal) === */
+.surface-well {
+  background: var(--surface-solid);
+  border: 1px solid var(--border-subtle);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.surface-terminal {
+  background: var(--surface-terminal);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.font-mono-code {
+  font-family: var(--font-mono);
+}
+
+/* === Hairline macOS-style Custom Scrollbar === */
+.studio-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.studio-scroll::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+.studio-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--scrollbar-thumb);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.studio-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scrollbar-thumb-hover);
+}
+
+/* === Subtle Specular Progress Bar Shimmer === */
+@keyframes shimmer-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.36),
+    transparent
+  );
+  animation: shimmer-slide 2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+/* === Tactile Copy / Path Confirmation Wash === */
+@keyframes confirm-wash {
+  0% {
+    opacity: 0;
+  }
+  25% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-confirm-wash {
+  animation: confirm-wash 760ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* === macOS-style Radix Overlay / Dialog / Sheet / Tooltip Physics === */
+@keyframes overlay-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes overlay-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes sheet-right-in {
+  from {
+    opacity: 0;
+    filter: blur(4px);
+    transform: translateX(34px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translateX(0) scale(1);
+  }
+}
+
+@keyframes sheet-right-out {
+  from {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translateX(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    filter: blur(3px);
+    transform: translateX(26px) scale(0.99);
+  }
+}
+
+@keyframes tooltip-in {
+  from {
+    opacity: 0;
+    filter: blur(3px);
+    transform: translateY(4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes tooltip-out {
+  from {
+    opacity: 1;
+    filter: blur(0px);
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    filter: blur(2px);
+    transform: translateY(2px) scale(0.97);
+  }
+}
+
+.studio-overlay {
+  position: fixed;
+  inset: 0;
+  border-radius: var(--shell-radius);
+}
+
+.studio-overlay[data-state="open"] {
+  animation: overlay-fade-in 220ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.studio-overlay[data-state="closed"] {
+  animation: overlay-fade-out 150ms ease-in forwards;
+}
+
+.studio-sheet {
+  position: fixed;
+  right: 12px;
+  top: 58px;
+  bottom: 12px;
+}
+
+.studio-sheet[data-state="open"] {
+  animation: sheet-right-in 300ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.studio-sheet[data-state="closed"] {
+  animation: sheet-right-out 180ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.studio-tooltip[data-state="delayed-open"],
+.studio-tooltip[data-state="instant-open"],
+.studio-tooltip[data-state="open"] {
+  animation: tooltip-in 170ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.studio-tooltip[data-state="closed"] {
+  animation: tooltip-out 110ms ease-in forwards;
+}
+
+.studio-toaster {
+  font-family: var(--font-sans);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .progress-shimmer::after,
+  .animate-confirm-wash,
+  .studio-overlay,
+  .studio-sheet,
+  .studio-tooltip {
+    animation: none !important;
+  }
+}

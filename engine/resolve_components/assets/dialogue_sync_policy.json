@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "revision": "2026-10-14-script-verbatim-human-handoff-r4",
+  "source": "explicit_user_request_2026-10-14",
+  "authority": "current_adopted_script_with_latest_explicit_user_corrections",
+  "subtitle_words_match_script": true,
+  "spoken_words_match_script": "desired_if_different_mark_for_human_review",
+  "preserve_speaker_order_and_complete_words": true,
+  "allowed_subtitle_formatting": [
+    "existing_domestic_punctuation_removal",
+    "existing_overseas_punctuation_formatting",
+    "evidenced_semantic_cue_splitting"
+  ],
+  "subtitle_sync": {
+    "start_anchor": "first_spoken_word_onset",
+    "end_anchor": "last_spoken_word_offset",
+    "target_offset_frames": 0,
+    "frame_quantization_tolerance_frames": 1,
+    "intentional_early_or_late_offset_allowed": false,
+    "extra_reading_tail_allowed": false,
+    "split_timing": "actual_audio_or_existing_word_timestamps_not_equal_duration"
+  },
+  "picture_voice_sync": {
+    "default": "same_source_interval_and_timeline_mapping_for_video_and_original_audio",
+    "move_trim_retime_together": true,
+    "speech_must_be_present_audible_and_in_sync": true,
+    "mixed_audio_energy_is_not_voice_evidence": true,
+    "exceptions_to_mouth_motion_test": [
+      "natural_pauses",
+      "breathing",
+      "scripted_silent_mouthing",
+      "voiceover",
+      "reaction_shots"
+    ],
+    "replacement_audio": "existing_correct_take_only_with_confirmed_voice_mouth_and_timing_match"
+  },
+  "confirmed_mismatch": "subtitle_uses_script_verbatim_mark_original_audio_difference_and_deliver",
+  "supersedes": "2026-09-29-dialogue-subtitle-av-sync-r3",
+  "asr_is_candidate_evidence_only": true,
+  "unresolved": "timeline_marker_and_human_handoff_continue_batch",
+  "execution": "codex_first_pass_selection_and_alignment_with_exception_only_review",
+  "automatic_word_and_lip_semantics_checker_implemented": false,
+  "workflow": "skills/drama-auto-edit/references/dialogue-sync.md",
+  "subtitle_authority": "script",
+  "requires_listening_approval_to_handoff": false
+}

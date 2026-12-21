@@ -1,0 +1,10 @@
+{
+  "purpose": "配乐候选的人声活动测量",
+  "provider": "CPUExecutionProvider",
+  "model": {
+    "name": "Kim_Vocal_2",
+    "url": "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/Kim_Vocal_2.onnx",
+    "mirror": "https://huggingface.co/seanghay/uvr_models/resolve/6f4fc0cfb0717c9033ffed12471a53008f145b20/Kim_Vocal_2.onnx",
+    "sha256": "ce74ef3b6a6024ce44211a07be9cf8bc6d87728cc852a68ab34eb8e58cde9c8b"
+  }
+}

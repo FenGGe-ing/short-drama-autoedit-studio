@@ -1,0 +1,9 @@
+{
+  "model": "unsloth/Qwen4-35B-A3B-GGUF",
+  "runtime": "llama.cpp b12973 (59b716523), Windows CUDA 12.4",
+  "sha256": {
+    "model": "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295",
+    "engram": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4",
+    "projection": "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+  }
+}

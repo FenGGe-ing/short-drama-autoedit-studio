@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "revision": "2026-10-13-sound-bindings-r2",
+  "dialogue_source_tolerance_frames": 1,
+  "relative_peak_tolerance_db": 0.1,
+  "missing_listening_binding": "pending_reuse_observed_evidence_when_hash_and_source_range_match",
+  "missing_actual_mix": "pending_no_automatic_render",
+  "unknown_embedded_music": "pending_preserve_dialogue",
+  "transition_grace_seconds": 0.4,
+  "sfx_hit_tolerance_seconds": 0.2,
+  "pleasant_states": ["joy", "comedy", "warm", "romance"],
+  "adverse_states": ["unease", "suspense", "danger", "grief"],
+  "states": ["joy", "comedy", "warm", "romance", "unease", "suspense", "danger", "grief", "neutral", "resolve", "anger", "action"],
+  "evidence_types": ["script", "frame", "transcript", "user_note", "listening"],
+  "evidence_review_states": ["observed", "unverified", "synthetic_fixture"],
+  "responses": ["continue", "replace", "stop", "enter", "develop"],
+  "event_decisions": ["add", "source_sufficient", "omit"],
+  "limitations": [
+    "Checks supplied observations and their connection to actual planned media; does not detect omitted story events.",
+    "An observed listening record is a supplied attestation, not proof the program listened.",
+    "Technical validation is not listening approval or creative quality approval."
+  ]
+}

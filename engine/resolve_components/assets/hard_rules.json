@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "revision": "2026-10-14-script-verbatim-human-handoff-r4",
+  "authority": "explicit_user_request_and_two_clarifications",
+  "episode_duration": {
+    "minimum_seconds": 40,
+    "includes_tail": true,
+    "measurement": "timeline_end_minus_start_divided_by_fps_no_overlap_double_count",
+    "material_shortage_basis": "effective_material_after_redundancy_removal_with_normal_tail_and_freeze",
+    "shortage_action": "continue_episode_and_batch_collect_warning_at_batch_end",
+    "notify_at": "whole_batch_finished",
+    "pause_is_batch_end": false,
+    "forbid_padding_with": [
+      "useless_repetition",
+      "unmotivated_slow_motion",
+      "extended_freeze_or_tail",
+      "unrelated_footage"
+    ],
+    "warning_fields": [
+      "episode",
+      "editor",
+      "timeline",
+      "actual_seconds",
+      "minimum_seconds",
+      "shortfall_seconds",
+      "reason",
+      "evidence"
+    ]
+  },
+  "redundant_card_footage": {
+    "required_action": "remove_repeated_useless_footage_inside_each_card",
+    "decision_owner": "codex_using_script_picture_and_audio_evidence",
+    "review_all_selected_cards": true,
+    "retain": [
+      "intentional_plot_repetition",
+      "necessary_dialogue",
+      "necessary_actions",
+      "meaningful_reactions",
+      "continuity"
+    ],
+    "not_sufficient_alone": [
+      "silence",
+      "low_motion",
+      "similar_pixels",
+      "same_filename",
+      "high_speed_preference"
+    ],
+    "record": [
+      "source_identity",
+      "source_in_out",
+      "reason_for_removal_or_retention",
+      "evidence",
+      "adjacent_cut_continuity"
+    ]
+  },
+  "relative_audio_peaks": {
+    "reference_scope": "current_story_segment_dialogue_peak",
+    "no_dialogue_segment": "nearest_dialogue_story_segment_with_reference_time_recorded",
+    "music_below_dialogue_db": 7,
+    "sfx_below_dialogue_db": 5,
+    "measurement": "same_actual_peak_metric_and_channel_policy_for_dialogue_music_and_sfx",
+    "target_formula": "target_peak_db = measured_dialogue_peak_db - offset_db",
+    "gain_formula": "gain_change_db = target_peak_db - measured_current_role_peak_db",
+    "role_overlap": "measure_combined_music_or_sfx_role_stem_not_each_layer_independently",
+    "render_remeasurement_required": false,
+    "fader_value_is_peak_difference": false,
+    "mixed_source_peak_is_isolated_dialogue_peak": false,
+    "missing_or_unreliable_dialogue_reference": "mark_unverified_keep_processing_other_work_do_not_invent_peak",
+    "clipping_response": "explicit_normalization_plans_preserve_user_role_targets_and_record_master_output_problem; legacy_plans_keep_relative_targets",
+    "record": [
+      "story_segment",
+      "dialogue_reference_range",
+      "peak_metric",
+      "dialogue_peak_db",
+      "music_peak_db",
+      "sfx_peak_db",
+      "applied_gain_changes",
+      "rendered_peak_differences"
+    ],
+    "render_remeasurement_required_when_output_requested": true,
+    "local_mix_verification": "measure_actual_local_mix_if_available_else_mark_unverified_no_automatic_render",
+    "music_rule_scope": "legacy_plans_without_audio_normalization_only"
+  },
+  "story_sound": {
+    "revision": "2026-09-29-first-pass-r2",
+    "policy": "assets/sound_story_policy.json",
+    "workflow": "skills/drama-auto-edit/references/story-sound.md",
+    "new_build_requires": [
+      "sound_story"
+    ],
+    "story_segmentation": "earliest_perceptible_story_or_audience_emotion_change_not_card_or_episode_boundaries",
+    "source_review": "every_selected_story_video_including_non_dialogue_actions",
+    "preflight": "sound_story.py validates supplied facts against actual audio segments",
+    "render_review": "opt_in_output_only_hash_bound_receipt",
+    "new_episode_group_requires_render_review": false,
+    "legacy_completed_project_recovery_compatible": true,
+    "maximum_automatic_revision_rounds_per_episode": 1,
+    "unresolved_episode": "report_only_human_handoff_continue_batch",
+    "automatic_emotion_recognition": false,
+    "automatic_listening_approval": false,
+    "review_mode_default": "exceptions",
+    "new_episode_group_requires_bound_receipt": false,
+    "full_episode_model_review_default": false,
+    "independent_qa_agent_default": false,
+    "review_context_seconds": {
+      "before": 2,
+      "after": 3
+    },
+    "merge_overlapping_review_windows": true,
+    "reuse_observed_asset_evidence_by_hash_and_source_range": true,
+    "execution_frequency": "skills/drama-auto-edit/references/lean-execution.md",
+    "sound_review_path": "optional_local_mode_required_only_for_explicit_output_review",
+    "local_edit_requires_render_review": false,
+    "legacy_explicit_group_requires_bound_receipt": true
+  },
+  "dialogue_sync": {
+    "revision": "2026-10-14-script-verbatim-human-handoff-r4",
+    "policy": "assets/dialogue_sync_policy.json",
+    "workflow": "skills/drama-auto-edit/references/dialogue-sync.md",
+    "required_in_first_pass": true,
+    "unresolved_episode_is_complete": false,
+    "extra_full_episode_qa": false,
+    "handoff_with_marked_issues": false,
+    "handoff_with_reported_issues": true
+  },
+  "local_edit_policy": {
+    "path": "assets/local_edit_policy.json",
+    "revision": "2026-10-09-local-edit-r1",
+    "default_mode": "local_edit_only",
+    "priority": "latest_explicit_user_rules"
+  },
+  "audio_normalization": {
+    "schema_version": 1,
+    "roles": {
+      "original": {
+        "normalization_mode": "Sample Peak Program",
+        "target_level": -1.0,
+        "set_level_mode": "relative"
+      },
+      "music": {
+        "normalization_mode": "True Peak",
+        "target_level": -8.0,
+        "set_level_mode": "independent"
+      }
+    }
+  },
+  "final_audio_validation": {
+    "independent_of_normalization_success": true,
+    "explicit_output_only": true,
+    "failure_state": "measurement_failed_with_delivery_warning",
+    "failure_action": "local_report_then_publish_with_warnings",
+    "unsupported_bus_fx": "skip_explain_no_ui_or_user_manual_setup",
+    "unsupported_optional_fx_is_release_blocker": false,
+    "unsupported_fx_exempts_actual_output_quality_failure": false,
+    "technical_exit_zero_is_listening_approval": false,
+    "quality_issue_blocks_human_handoff": false
+  },
+  "required_music_per_episode": true,
+  "required_emotional_sfx_per_episode": true,
+  "quality_delivery": {
+    "default": "report_only",
+    "legacy_missing_field": "timeline_markers",
+    "native_failure_is_success": false,
+    "report_is_listening_approval": false,
+    "quality_issue_blocks_saved_handoff": false,
+    "real_save_and_identity_required": true
+  }
+}

@@ -1,0 +1,168 @@
+{
+  "profile_version": 6,
+  "evidence": {
+    "sample_projects": 16,
+    "nonempty_timelines": 200,
+    "note": "包含少量疑似重复时间线，不按200个独立训练样本宣称泛化能力。此配置为显式经验规则，不是模型权重训练。"
+  },
+  "unified_output": {
+    "timeline_fps": 25,
+    "width": 1080,
+    "height": 1920,
+    "tail_frames": 55,
+    "freeze_frames": 32,
+    "evidence": "200条样本尾帧均55帧齐尾；98条有定格，其中97条32帧。统一使用32帧定格为用户确认的偏好。",
+    "freeze_zoom_start": 1.0,
+    "freeze_zoom_end": 1.1,
+    "tail_include_source_audio": true
+  },
+  "story_rules": [
+    "硬规则：单卡出现大量重复无用镜头必须剪掉，逐卡以剧本、画面、声音和剪口连续性取证；不能为了凑40秒保留废镜，也不机械删除必要沉默、动作或有意重复。",
+    "先建立剧本对白与动作证据表，再按原片转录、抽帧匹配。文件名只用于归组。",
+    "保留有意重复、情绪停顿、看表、跌坐、离开、关门、牵手等必要动作；静音不是自动删除条件。",
+    "同卡多版本比较对白完整性、表演、脸部/手部缺陷、角色与空间连续性及前后镜衔接。无法证明的指标记未验证，不能按最新文件优先代替。",
+    "剧情、对白及角色身份正确的可用候选中，优先表演和情绪，可接受并后置标记轻微画面瑕疵；不因此放宽剧情对白完整性、身份和必要连续性要求。",
+    "低把握自动选择后置标记。缺必需剧情或台词而无替代素材时标未完成，不写出已完整保留剧本的假结论。",
+    "最新规则：字幕文字逐字以最新采用剧本的人物台词为准，不增删改词、不串说话人；ASR仅用于定位，字幕继承已验证的源映射和真实时码。已知原声错词、字幕错位、口型无人声或未知时码保留quality_pending与对应时间线标记，继续可执行工作并允许原生可编辑工程交付人工；不能假称实际原声已修正、已经听审或质量全部通过。首次规划执行、异常才QA。"
+  ],
+  "sound_rules": [
+    "首次选片同步写sound_story和实际audio；默认本地校验及异常短窗，用户要求输出时才生成预览绑定记录，不重复全片听审或独立QA。",
+    "新计划原生归一化：配乐逐段True Peak -8dBTP；人声所在原声整集Sample Peak Program -1dBFS统一增益保留强弱。原生回读、保存重开与总混音验收分开；音效低可靠剧情段人声5dB规则保留待实测。见references/audio-normalization.md。",
+    "配乐段落根据剧情转折与情绪走向确定，不按固定每10秒换曲。",
+    "尽量持续铺乐，通过换曲、音量和音效表现情绪变化；允许剧情需要的留白，不强制全程有乐。",
+    "对白为主；先看本地原声峰值和响度，再确定配乐电平、淡入淡出，并在实际混音预览上复测。",
+    "音效必须有动作证据或明确情绪转场目的，不从静帧猜测撞击/脚步后凭空加声。",
+    "在反转、震惊、冲突和爽点处加强情绪音效，同时保证对白清楚。",
+    "优先清理剧情片段自带配乐并统一重配，保护对白完整清楚；不能干净分离时保留原声并在时间线和交接清单标待处理，禁止静音或损伤对白来冒充清理成功。尾帧模板自带声音不属于清理对象，继续完整同步保留。",
+    "曲库标签、文件名和样本用法只能支持候选选择；未经听审不得宣称音乐情绪与听感已验证。",
+    "尾帧原有声音须独立保留并与画面同源区间对齐；复测完整混音真峰，不得漏声或削波。"
+  ],
+  "delivery_rules": [
+    "默认只在本地达芬奇同剧本工程内剪辑并保存，不输出成品、预览、DRP/DRT或媒体包；用户明确要求时启用对应输出。",
+    "同一剧本名称长期复用同一工程，每集独立时间线；不按批次、剪辑师或修订另建工程。",
+    "尾帧MOV叠加片段混合模式必须滤色Screen，写入后及保存重开回读；问题继续处理并在批末写时间线标记。",
+    "硬规则：单集含正常片尾至少40秒，以时间线实际长度计时。有效素材清理后不足则照常完成其他集，只在整批结束时统一报警，不延长包装、循环废镜或无剧情理由慢放凑数。",
+    "V1剧情与定格、V2尾帧、A1原声；配乐/音效独立可编辑轨道；原生可编辑字幕。",
+    "国内/海外分别用实际原生模板：国内必须单行max_lines=1，海外允许一行或两行max_lines=2。保持原字体、字号、整体缩放及样式，程序核对文字/时码/样式，仅对具体异常看代表帧，防止自动折行。国内超宽句按实际音频或已有词级时间与语义拆成连续单行，不均分时间、不删字、不改小字号或scale。",
+    "国内字幕不加任何标点；海外字幕必须按句意使用规范标点，跨多个字幕条的句子按完整句意处理。标点处理不允许删改对白实词、缩短姓名或伪造时码。",
+    "混帧率入出点必须实际回读。首次音轨先放原声，再添加配乐轨；每步保存。",
+    "所用原片保留完整文件，并保留原文件名供RelinkClips。不要用ReplaceClip代替重链接：当前21.1实测有1源帧偏移。",
+    "原生ArchiveProject在本机实测崩溃；明确请求移交时使用DRP加媒体包、重链接及程序回读，额外恢复渲染按具体异常触发。",
+    "定格原静帧保留，Fusion Size 1.0→1.1曲线经Export/Import/Load后保存，重开与恢复时检查图、源绑定和实际画面。"
+  ],
+  "dialogue_mismatch_policy": {
+    "source": "explicit_user_request_2026-10-14",
+    "applied_by": "codex_first_pass_selection_and_alignment_with_exception_only_review",
+    "condition": "confirmed_source_dialogue_error_and_no_script_correct_candidate",
+    "subtitle_authority": "current_adopted_script_with_latest_explicit_user_corrections",
+    "audio_action": "script_verbatim_subtitle_mark_audio_difference_and_handoff",
+    "review_locations": [
+      "timeline_marker",
+      "handoff_review_list"
+    ],
+    "review_fields": [
+      "time_range",
+      "script_line",
+      "heard_line",
+      "evidence",
+      "original_audio_needs_correction"
+    ],
+    "subtitle_timing": "exact_actual_first_word_onset_to_last_word_offset_frame_quantization_only",
+    "asr_uncertainty": "pending_listening_review_not_confirmed_source_error",
+    "missing_dialogue_or_plot": "remains_unresolved_even_if_subtitle_text_added",
+    "automated_source_error_detection_claimed": false,
+    "completion_if_unresolved": false,
+    "supersedes": "explicit_user_choice_B_2026-09-28"
+  },
+  "creative_preferences": {
+    "source": "explicit_user_answers_2026-09-28",
+    "applied_by": "codex_first_pass_planning_and_exception_only_review",
+    "candidate_priority_after_story_dialogue_identity_checks": "performance_and_emotion_before_minor_visual_perfection",
+    "minor_visual_flaws": "allow_with_timeline_and_handoff_review_flags",
+    "music_density": "generally_continuous_with_story_driven_silence_allowed",
+    "sfx_style": "emphasize_reversal_shock_conflict_and_payoff_keep_dialogue_clear",
+    "embedded_scene_music": "prefer_remove_and_rescore_preserve_dialogue_flag_if_not_cleanly_separable",
+    "embedded_music_fallback": "preserve_original_audio_and_flag_time_range_in_timeline_and_handoff",
+    "tail_template_audio": "preserve_exempt_from_scene_music_removal",
+    "body_motion": "allow_story_driven_moderate_push_in_zoom_and_subtle_shake",
+    "body_motion_constraints": [
+      "preserve_character_expression_key_action_and_subtitle_visibility",
+      "do_not_apply_to_every_shot_without_story_reason",
+      "retain_editable_effects_when_actually_implemented",
+      "does_not_change_required_tail_freeze_zoom_1_to_1_1"
+    ],
+    "independent_model_api": false,
+    "automated_audio_separation_validated": false,
+    "body_motion_automation_validated": false,
+    "preference_update_is_delivery_revalidation": false
+  },
+  "subtitle_punctuation": {
+    "domestic": "none",
+    "overseas": "required_standard_punctuation_by_sentence_meaning"
+  },
+  "subtitle_max_lines": {
+    "domestic": 1,
+    "overseas": 2
+  },
+  "subtitle_line_policy": {
+    "source": "explicit_current_user_requirement",
+    "domestic": "Exactly one visible line per caption. Merge existing line breaks when the original text fits at the unchanged style. Otherwise split into consecutive single-line captions using actual audio or existing word timings and semantic boundaries.",
+    "overseas": "One or two visible lines per caption; at most two.",
+    "preserve_template_font_size_scale": true,
+    "forbidden": [
+      "reduce_font_size_to_fit",
+      "reduce_overall_scale_to_fit",
+      "change_font_to_fit",
+      "delete_text",
+      "equal_duration_splitting_without_audio_evidence"
+    ],
+    "render_every_caption_for_actual_line_count": true,
+    "missing_timing_evidence": "Keep the affected correction incomplete; do not claim synchronized subtitles."
+  },
+  "mandatory_edit_rules": {
+    "path": "assets/hard_rules.json",
+    "revision": "2026-09-28-duration-pacing-mix-r1",
+    "priority": "latest_user_rules_override_historical_sample_levels_and_pacing"
+  },
+  "story_sound": {
+    "revision": "2026-09-29-first-pass-r2",
+    "policy": "assets/sound_story_policy.json",
+    "workflow": "skills/drama-auto-edit/references/story-sound.md",
+    "new_build_requires": [
+      "sound_story"
+    ],
+    "story_segmentation": "earliest_perceptible_story_or_audience_emotion_change_not_card_or_episode_boundaries",
+    "source_review": "every_selected_story_video_including_non_dialogue_actions",
+    "preflight": "sound_story.py validates supplied facts against actual audio segments",
+    "render_review": "opt_in_output_only_hash_bound_receipt",
+    "new_episode_group_requires_render_review": false,
+    "legacy_completed_project_recovery_compatible": true,
+    "maximum_automatic_revision_rounds_per_episode": 1,
+    "unresolved_episode": "keep_pending_continue_other_episodes_report_at_batch_end",
+    "automatic_emotion_recognition": false,
+    "automatic_listening_approval": false,
+    "review_mode_default": "exceptions",
+    "new_episode_group_requires_bound_receipt": false,
+    "full_episode_model_review_default": false,
+    "independent_qa_agent_default": false,
+    "review_context_seconds": {
+      "before": 2,
+      "after": 3
+    },
+    "merge_overlapping_review_windows": true,
+    "reuse_observed_asset_evidence_by_hash_and_source_range": true,
+    "execution_frequency": "skills/drama-auto-edit/references/lean-execution.md",
+    "legacy_explicit_group_requires_bound_receipt": true,
+    "local_edit_requires_render_review": false,
+    "sound_review_path": "optional_local_mode_required_only_for_explicit_output_review"
+  },
+  "dialogue_sync": {
+    "revision": "2026-09-29-dialogue-subtitle-av-sync-r3",
+    "policy": "assets/dialogue_sync_policy.json",
+    "workflow": "skills/drama-auto-edit/references/dialogue-sync.md",
+    "required_in_first_pass": true,
+    "unresolved_episode_is_complete": false,
+    "extra_full_episode_qa": false
+  },
+  "local_edit_policy": "assets/local_edit_policy.json"
+}

@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "updated_date": "2026-10-26",
+  "font_binaries_bundled": true,
+  "delivery_contract": {
+    "declare": [
+      "selected_profile",
+      "required_family",
+      "required_style",
+      "font_file_version",
+      "font_file_sha256",
+      "font_binary_included",
+      "license_file_included",
+      "recipient_font_check_status"
+    ],
+    "missing": "Automatically prepare the exact bundled font in the Windows user font scope. Preserve and block conflicting fonts or failed setup; do not substitute. Native rendering still verifies application recognition.",
+    "render_required": true,
+    "cross_machine_note": "Restoring on the same machine does not verify appearance on a recipient machine without the exact fonts."
+  },
+  "fonts": [
+    {
+      "id": "source_han_sans_cn_normal_v1",
+      "required_family": "思源黑体 CN Normal",
+      "required_style": "Regular",
+      "english_family": "Source Han Sans CN Normal",
+      "postscript_name": "SourceHanSansCN-Normal",
+      "source_file": "assets/bundled/fonts/SourceHanSansCN-Normal.otf",
+      "size_bytes": 8344108,
+      "sha256": "df5ff3ec41c52fa0bf63239e4ac056bdba0f3ef6510c71ebe4dc3b78cbd2370b",
+      "version": "Version 1.000;PS 1;hotconv 1.0.78;makeotf.lib2.5.61930",
+      "copyright_from_name_table": "Copyright © 2014 Adobe Systems Incorporated. All Rights Reserved.",
+      "license_from_name_table": "Apache License, Version 2.0",
+      "license_url_from_name_table": "http://www.apache.org/licenses/LICENSE-2.0.html",
+      "adjacent_license_or_readme_found": false,
+      "license_scope_note": "Exact historical font bytes and matching full license bundled; font family/style and existing template bytes unchanged.",
+      "project_delivery_license": {
+        "file": "assets/bundled/licenses/LICENSE-Apache-2.0.txt",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size_bytes": 11358,
+        "included_in_current_user_project_package": true,
+        "reported_by": "root",
+        "note": "Historical project delivery evidence retained. Current plugin additionally bundles this exact license and font."
+      },
+      "bundled_file": "assets/bundled/fonts/SourceHanSansCN-Normal.otf",
+      "license_file": "assets/bundled/licenses/LICENSE-Apache-2.0.txt",
+      "font_binary_included": true,
+      "license_file_included": true,
+      "license_sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    },
+    {
+      "id": "noto_sans_sc_vf_2_04",
+      "preset_family_string": "Noto Sans SC Medium",
+      "preset_style_string": "Bold",
+      "actual_file_family": "Noto Sans SC",
+      "source_file": "assets/bundled/fonts/NotoSansSC-VF.ttf",
+      "size_bytes": 17773244,
+      "sha256": "763146584cf0710223441356b4395e279021b0806c196614377a7a0174ae074a",
+      "version": "Version 2.04;241114210130;non-release",
+      "variable_weight_axis": {
+        "minimum": 100,
+        "default": 100,
+        "maximum": 900,
+        "medium_named_instance": 500,
+        "bold_named_instance": 700
+      },
+      "font_resolution_note": "File has Medium and Bold instances. Exact Resolve selection for the saved family/style string still requires a render; file presence alone is not a match.",
+      "copyright_from_name_table": "© 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.",
+      "license_from_name_table": "SIL Open Font License, Version 1.1",
+      "license_url_from_name_table": "http://scripts.sil.org/OFL",
+      "adjacent_license_or_readme_found": null,
+      "license_scope_note": "Exact historical font bytes and matching full license bundled; font family/style and existing template bytes unchanged.",
+      "bundled_file": "assets/bundled/fonts/NotoSansSC-VF.ttf",
+      "license_file": "assets/bundled/licenses/OFL-NotoSansSC.txt",
+      "font_binary_included": true,
+      "license_file_included": true,
+      "license_sha256": "8c141a030d6293a8fb93a0a1dcfaaeffac55a46342a8a0f7bba4f150e9ec914c"
+    }
+  ],
+  "bundled_manifest": "assets/bundled/manifest.json"
+}

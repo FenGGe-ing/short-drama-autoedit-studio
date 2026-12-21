@@ -1,0 +1,55 @@
+# Short Drama AutoEdit Studio
+
+面向 DaVinci Resolve Studio 的 Windows 短剧自动剪辑工作台。输入剧本和按集整理的素材，工作台会比对对白、筛选镜头、编排字幕与声音，并把剪辑结果写入可继续编辑的时间线。
+
+**源码版本为 v0.4.1-rc.14 公测版。** [模型下载与校验](docs/MODELS.md) · [运行环境](docs/RUNTIME.md) · [完整包使用说明](使用说明.md)
+
+## 能做什么
+
+- **剪辑**　结合剧本、语音和画面证据选择对白及表演片段，保留同期声，标记需要复核的镜头。
+- **字幕与片尾**　对齐字词时码，按剧本校正台词，结合语义和模板宽度断句。可在已有时间线上独立处理字幕与尾帧。
+- **音乐与音效**　按剧情选择乐段和音效，控制对白与配乐的相对音量，局部处理突出的峰值。支持关联本地素材、导入分类记录和管理虚拟素材库。
+- **工程交付**　通过 Resolve 本地脚本接口写入原生剪辑、音轨和标记，支持任务记录、复核与恢复。
+
+## 从源码开始
+
+只查看和调试界面时，安装 Node.js 和 npm 后，在仓库根目录执行以下命令。浏览器预览使用模拟数据，不需要模型或 Resolve。
+
+```powershell
+cd frontend
+npm ci
+npm run dev
+```
+
+在 `frontend` 目录中执行以下命令可检查 TypeScript 并构建桌面界面。生成的 `ui_dist/` 位于仓库根目录。
+
+```powershell
+npm run typecheck
+npm run build
+```
+
+使用 Python 3.12 在仓库根目录运行一组离线测试。
+
+```powershell
+python -B -X utf8 -m unittest discover -s tests -p "test_episode_bin.py"
+```
+
+## 运行范围
+
+仓库提供源码、测试、构建脚本、配置和校验清单。克隆后可独立开发前端和测试剪辑逻辑。运行完整桌面流程还需准备 [运行组件与授权素材](docs/RUNTIME.md)。完整包使用说明中的启动器、预装组件和随包媒体不包含在 Git 中。
+
+6 个模型权重合计约 26.15 GiB。下载页提供固定版本链接、相对路径、字节数和 SHA-256。默认使用本地模型。选用在线服务时，请在自己的工作台中填写密钥，勿提交 `数据/` 目录、个人设置、日志或任务文件。
+
+## 源码导览
+
+| 目录或文件 | 用途 |
+| --- | --- |
+| `界面.py`、`edit_job.py` | 桌面宿主与任务入口，打包时宿主文件名为 `edit_ui.py` |
+| `engine/` | 剪辑决策、音频、字幕、模型调用、素材库和 Resolve 写入 |
+| `subtitle_kit/app/` | 字幕工具与基础预设 |
+| `frontend/` | React、TypeScript 和 Vite 界面 |
+| `launcher/` | Windows 启动器源码与图标 |
+| `benchmarks/` | 构建、组件核验和完整包检查 |
+| `tests/`、`engine/tests/`、`frontend/tests/` | 测试与模拟数据 |
+
+第三方组件保留各自的许可与来源记录，见 [Liquid Glass](frontend/src/components/liquid-glass/UPSTREAM.json)、[jieba](engine/subtitle_language/NOTICE.md) 和 [组件清单](docs/components/)。

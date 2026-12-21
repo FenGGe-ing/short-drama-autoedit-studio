@@ -1,0 +1,19 @@
+/* The keyboard keeps its focus ring while the pointer reveals the other option. */
+.path-picker-pair:not([data-pointed-picker]) [data-picker-choice]:focus-visible {
+  --glass-open: 1;
+}
+
+:is(
+  .path-picker-pair[data-pointed-picker="file"] [data-picker-choice="directory"],
+  .path-picker-pair[data-pointed-picker="directory"] [data-picker-choice="file"],
+  .path-picker-pair:not([data-pointed-picker]):has([data-picker-choice]:focus-visible)
+    [data-picker-choice]:not(:focus-visible)
+) {
+  padding-inline: 0 !important;
+
+  /* GlassReveal keeps the word mounted and animates these properties on display. */
+  & > span > span[aria-hidden] {
+    width: 0 !important;
+    opacity: 0 !important;
+  }
+}

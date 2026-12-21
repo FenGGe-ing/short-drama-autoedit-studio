@@ -1,0 +1,7 @@
+# Preserve component digests on Windows. The frontend has its own LF rules.
+* -text
+*.ico binary
+*.drt binary
+*.preset binary
+*.gz binary
+*.png binary

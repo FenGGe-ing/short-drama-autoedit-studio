@@ -1,0 +1,19 @@
+{
+  "product": "Microsoft Edge WebView2 Runtime Evergreen Standalone Installer (x64)",
+  "publisher": "Microsoft Corporation",
+  "package": "runtime/webview2/MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+  "downloaded_on": "2026-12-17",
+  "download_page": "https://developer.microsoft.com/zh-cn/microsoft-edge/webview2/#download-section",
+  "distribution": "https://learn.microsoft.com/zh-cn/microsoft-edge/webview2/concepts/distribution",
+  "source": "https://go.microsoft.com/fwlink/?LinkId=2124701",
+  "resolved_source": "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/43207df9-e138-4c66-b6d4-73b5f82d6702/MicrosoftEdgeWebView2RuntimeInstallerX64.exe",
+  "bytes": 295406344,
+  "sha256": "00e9d4b9a1fc262393234092f4aa5ec565479caed2801d2df01634a7429674eb",
+  "authenticode": {
+    "status": "Valid",
+    "subject": "CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US",
+    "issuer": "Microsoft Code Signing PCA 2024",
+    "timestamp_service": "Microsoft Time-Stamp Service"
+  },
+  "installer_file_version": "1.3.327.23"
+}

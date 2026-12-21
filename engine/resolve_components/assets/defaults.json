@@ -1,0 +1,306 @@
+{
+  "schema_version": 1,
+  "resolve_python": "",
+  "python": "",
+  "ffmpeg": "",
+  "music_library": "",
+  "sfx_library": "",
+  "tail_template": "assets/bundled/tail_template.mov",
+  "fps": 25,
+  "width": 1080,
+  "height": 1920,
+  "output_directory": null,
+  "editor_assignments": null,
+  "tail_overlay_seconds": 2.2,
+  "freeze_seconds": 1.28,
+  "model_service": "current_codex_session_only",
+  "separate_model_api": false,
+  "source_480p_super_scale": {
+    "enabled_by_default": true,
+    "native_multiplier": 2,
+    "native_variant": "ordinary_not_enhanced",
+    "preserve_sharpness_and_noise_reduction": true,
+    "standard_short_side": 480,
+    "project_confirmed_dimensions": [
+      [
+        496,
+        864
+      ],
+      [
+        864,
+        496
+      ]
+    ],
+    "unknown_dimensions": "record_and_require_tier_evidence",
+    "verify_after_save_group_and_restore": true
+  },
+  "delivery_per_episode_media_bin": true,
+  "required_sfx_per_episode": true,
+  "approved_audio_baseline": "2026-10-14_music_true_peak_minus8_independent_original_sample_peak_program_minus1_relative",
+  "notes": "剧本原名工程、纯集号分集、25fps、仅原生接口；当前集一次决策与回读，批末统一核对。问题只保存本地报告，不写时间线质量标记。真实文件缺失、身份冲突或未保存不能算完成。",
+  "freeze_zoom_start": 1.0,
+  "freeze_zoom_end": 1.1,
+  "tail_include_source_audio": true,
+  "subtitle_profiles_manifest": "assets/subtitle_profiles/manifest.json",
+  "subtitle_max_lines": {
+    "domestic": 1,
+    "overseas": 2
+  },
+  "subtitle_preserve_template_font_size_scale": true,
+  "subtitle_overwidth_timing": "actual_audio_or_existing_word_timestamps_with_semantic_boundaries",
+  "confirmed_dialogue_mismatch_policy": "script_verbatim_subtitles_mark_audio_difference_deliver_for_human_review",
+  "subtitle_punctuation": {
+    "domestic": "none",
+    "overseas": "required_standard_punctuation_by_sentence_meaning"
+  },
+  "creative_preferences": {
+    "applied_by": "codex_first_pass_planning_and_exception_only_review",
+    "candidate_priority_after_story_dialogue_identity_checks": "performance_and_emotion_before_minor_visual_perfection",
+    "music_density": "generally_continuous_with_story_driven_silence_allowed",
+    "sfx_style": "review_each_reversal_shock_conflict_action_and_payoff_add_evidenced_effects_not_merely_one_per_episode",
+    "embedded_scene_music": "prefer_remove_and_rescore_preserve_dialogue_flag_if_not_cleanly_separable",
+    "tail_template_audio": "preserve_exempt_from_scene_music_removal",
+    "body_motion": "allow_story_driven_moderate_push_in_zoom_and_subtle_shake",
+    "pacing": "remove_semantically_redundant_useless_card_footage_preserve_required_story_actions_and_dialogue"
+  },
+  "mandatory_edit_rules": {
+    "path": "assets/hard_rules.json",
+    "revision": "2026-10-14-script-verbatim-human-handoff-r4",
+    "enforcement": "first_pass_planning_native_readback_local_report_rendered_checks_only_for_explicit_output"
+  },
+  "story_sound": {
+    "revision": "2026-09-29-first-pass-r2",
+    "policy": "assets/sound_story_policy.json",
+    "workflow": "skills/drama-auto-edit/references/story-sound.md",
+    "new_build_requires": [
+      "sound_story",
+      "timing_receipt_path"
+    ],
+    "story_segmentation": "earliest_perceptible_story_or_audience_emotion_change_not_card_or_episode_boundaries",
+    "source_review": "every_selected_story_video_including_non_dialogue_actions",
+    "preflight": "preflight.py: bounded grouped exceptions; full detail stays local",
+    "render_review": "opt_in_output_only_hash_bound_receipt",
+    "new_episode_group_requires_render_review": false,
+    "legacy_completed_project_recovery_compatible": true,
+    "maximum_automatic_revision_rounds_per_episode": 1,
+    "unresolved_episode": "report_only_human_handoff_continue_batch",
+    "automatic_emotion_recognition": false,
+    "automatic_listening_approval": false,
+    "review_mode_default": "exceptions",
+    "new_episode_group_requires_bound_receipt": false,
+    "full_episode_model_review_default": false,
+    "independent_qa_agent_default": false,
+    "review_context_seconds": {
+      "before": 2,
+      "after": 3
+    },
+    "merge_overlapping_review_windows": true,
+    "reuse_observed_asset_evidence_by_hash_and_source_range": true,
+    "execution_frequency": "skills/drama-auto-edit/references/lean-execution.md",
+    "sound_review_path": "optional_local_mode_required_only_for_explicit_output_review",
+    "local_edit_requires_render_review": false,
+    "legacy_explicit_group_requires_bound_receipt": true
+  },
+  "dialogue_sync": {
+    "revision": "2026-10-14-script-verbatim-human-handoff-r4",
+    "policy": "assets/dialogue_sync_policy.json",
+    "workflow": "skills/drama-auto-edit/references/dialogue-sync.md",
+    "required_in_first_pass": true,
+    "unresolved_episode_is_complete": false,
+    "extra_full_episode_qa": false,
+    "handoff_with_marked_issues": false,
+    "handoff_with_reported_issues": true
+  },
+  "local_edit_policy": {
+    "path": "assets/local_edit_policy.json",
+    "revision": "2026-10-09-local-edit-r1",
+    "default_mode": "local_edit_only",
+    "priority": "latest_explicit_user_rules"
+  },
+  "default_delivery_mode": "local_edit_only",
+  "render_final_by_default": false,
+  "render_preview_by_default": false,
+  "export_project_by_default": false,
+  "package_media_by_default": false,
+  "project_scope": "script_title",
+  "project_naming": {
+    "new_project_name": "script_title_original_display_name",
+    "prefix": null,
+    "date_or_episode_range_suffix": false,
+    "timeline_name": "episode_number_no_padding",
+    "root_media_bin_name": "episode_number_no_padding",
+    "reuse_identity": "native_project_and_timeline_uid",
+    "unknown_same_name": "verify_do_not_auto_adopt_or_overwrite",
+    "existing_bound_project": "preserve_name_and_manual_edits"
+  },
+  "native_execution_contract": {
+    "resolve_operations": "native_scripting_api_only",
+    "ui_automation": false,
+    "require_user_manual_operation": false,
+    "unsupported_action": "skip_explain_continue_other_work",
+    "unsupported_required_feature": "unsupported_incomplete_never_passed",
+    "unsupported_optional_action_blocks_release": false,
+    "technical_exit_zero_is_content_review_pass": false,
+    "normalization_success_is_final_mix_pass": false,
+    "failed_final_audio_validation": "preserve_measurement_in_local_report_publish_with_warnings_except_actual_execution_failure"
+  },
+  "project_split_requires_explicit_user_request": true,
+  "continue_on_issue": true,
+  "issue_markers_at_batch_end": false,
+  "first_install_require_library_selection_if_missing": true,
+  "tail_composite_mode_name": "Screen",
+  "tail_composite_readback_required": true,
+  "tail_composite_mode_legacy_value": 5,
+  "tail_composite_mode_constant": "COMPOSITE_SCREEN",
+  "tail_composite_legacy_note": "Legacy numeric sample is not authoritative; read runtime Resolve.COMPOSITE_SCREEN.",
+  "material_export": {
+    "workflow": "skills/drama-auto-edit/references/material-export.md",
+    "engine": "scripts/material_export.py",
+    "enabled_on_explicit_request": true,
+    "supports_manual_projects": true,
+    "format": "mp4",
+    "codec": "H264",
+    "resolution_and_frame_rate": "inherit_timeline",
+    "existing_file": "skip_and_report",
+    "file_stem": "episode_number_no_padding",
+    "versions_from_existing_folders": true,
+    "subtitle_free_removes": [
+      "subtitle",
+      "person_title",
+      "location_title"
+    ],
+    "music_free_removes": [
+      "music"
+    ],
+    "preserve_audio_roles": [
+      "original",
+      "sfx",
+      "tail"
+    ],
+    "srt_source": "current_native_timeline_selected_subtitle_track",
+    "subtitle_video_output": {
+      "final": "BurnIn",
+      "no_music": "BurnIn",
+      "no_subtitles": "disabled",
+      "no_music_no_subtitles": "disabled"
+    },
+    "restore_original_track_and_clip_states": true,
+    "render_jobs": "serial_per_variant"
+  },
+  "music_reuse": {
+    "scope": "same_script_across_episodes_and_batches",
+    "identity": "source_sha256_or_reviewed_catalog_song_id_with_canonical_offset",
+    "priority": [
+      "story_suitability",
+      "different_unused_track"
+    ],
+    "necessary_repeat": "replace_first_else_mark_unresolved_and_handoff_not_quality_pass",
+    "record_after": "native_source_ranges_verified_and_project_saved",
+    "script": "scripts/music_reuse.py",
+    "within_episode": "no_separate_repeated_song_occurrences",
+    "continuous_passage": "same_episode_same_song_same_track_and_source_and_timeline_adjacent_counts_once"
+  },
+  "emotion_sfx": {
+    "script": "scripts/emotion_sfx.py",
+    "selector": "scripts/emotion_sfx_select.py",
+    "workflow": "skills/drama-auto-edit/references/emotion-sfx.md",
+    "scope": "post_added_emotional_emphasis_only",
+    "classification": "sound_story.cues[].sfx_kind",
+    "unknown_kind": "pending_review_do_not_assume",
+    "catalog": "observed_content_hash_source_window_and_emotion_intensity_tags",
+    "selection": "suitability_first_then_less_used_same_show_candidates",
+    "shortlist_default": 3,
+    "shortlist_maximum": 5,
+    "repeat_exception": "reason_does_not_clear_repeat_warning_replace_first_else_mark_and_handoff",
+    "record_after": "native_audio_ranges_and_enabled_state_verified_and_project_saved",
+    "no_automatic_listening_approval": true,
+    "additional_full_episode_model_reviews": 0
+  },
+  "execution_checks": {
+    "emotion_sfx": "scripts/emotion_sfx.py",
+    "subtitle_coverage": "scripts/script_subtitles.py via subtitle_coverage.py",
+    "subtitle_evidence_field": "script_dialogue_path",
+    "subtitle_missing_or_unknown": "mark_timeline_deliver_with_warnings",
+    "subtitle_native_reopen_check": true,
+    "timing_compiler": "scripts/plan_timing.py",
+    "batch_preflight": "scripts/preflight.py",
+    "normal_model_rechecks": 0,
+    "max_exception_groups_in_summary": 8,
+    "evidence_content_hash_required": true,
+    "max_sparse_frames_per_source": 30,
+    "full_episode_qa_default": false,
+    "project_identity": "native_uid",
+    "completion_pending_state": "built_with_pending"
+  },
+  "audio_normalization": {
+    "schema_version": 1,
+    "roles": {
+      "original": {
+        "normalization_mode": "Sample Peak Program",
+        "target_level": -1.0,
+        "set_level_mode": "relative"
+      },
+      "music": {
+        "normalization_mode": "True Peak",
+        "target_level": -8.0,
+        "set_level_mode": "independent"
+      }
+    }
+  },
+  "required_music_per_episode": true,
+  "required_emotional_sfx_per_episode": true,
+  "subtitle_authority": "script",
+  "script_dialogue_evidence_field": "script_dialogue_path",
+  "human_handoff": {
+    "default": true,
+    "quality_issues": "native_timeline_markers_and_report_continue_delivery",
+    "technical_failure": "missing_output_unsaved_project_unknown_identity_or_active_render_never_claim_success",
+    "perfect_first_pass_required": false,
+    "semantic_listening_gate_for_script_subtitles": false
+  },
+  "bundled_resources": {
+    "manifest": "assets/bundled/manifest.json",
+    "resolver": "scripts/bundled_resources.py",
+    "default_selection": "profile_based_no_user_path_required",
+    "font_preparation": "automatic_per_user_exact_font",
+    "tail": "original_25fps_55_frames_with_source_audio",
+    "manual_font_or_preset_install_required": false,
+    "relative_paths_base": "plugin_root",
+    "explicit_project_tail_override": "preserve"
+  },
+  "audio_review_mode": "evidence_assisted",
+  "task_completion": {
+    "scope": "all_requested_episodes",
+    "intermediate_states_are_completion": false,
+    "requires_verified_saved_checkpoints": true,
+    "audio_review_default": "evidence_assisted",
+    "unlistened_audio": "truthful_pending_with_bound_transcript_and_extracted_audio",
+    "strict_listening": "explicit_user_request_and_capability_check_before_native_writes",
+    "creative_quality_is_separate": true
+  },
+  "quality_delivery": "report_only",
+  "native_snapshot_scope": "current_timeline",
+  "context_detail": "compact",
+  "production_model": {
+    "model": "gpt-6.1-sol",
+    "reasoning_effort": "high",
+    "enforcement": "host_configuration_required",
+    "session_model_verified": false
+  },
+  "creative_parallelism": 2,
+  "continuous_task_completion": {
+    "scope": "all_requested_episodes",
+    "intermediate_states_are_completion": false,
+    "requires_verified_saved_checkpoints": true,
+    "quality_delivery": "report_only",
+    "source_and_native_integrity_checks": true,
+    "model_decisions_continue_in_current_turn": true,
+    "maximum_automatic_revision_rounds_per_episode": 1,
+    "external_stop_conditions": [
+      "user_stop",
+      "unavailable_required_input_or_host",
+      "platform_execution_or_usage_limit"
+    ],
+    "promise_unconditional_uninterrupted_execution": false
+  }
+}

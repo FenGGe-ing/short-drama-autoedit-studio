@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "asset": "tail_template.mov",
+  "size_bytes": 36020804,
+  "sha256": "807d6f9960d2480418fad352380645856048aaf4f8bbcb07d95aec4a03773dab",
+  "preserved_content": "Full original 2.20 seconds, 1080x1920, 25 fps, ProRes HQ video with stereo PCM audio.",
+  "purpose": "Default end-frame template for the portable editing workbench."
+}

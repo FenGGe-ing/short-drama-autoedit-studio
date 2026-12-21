@@ -1,0 +1,103 @@
+{
+  "schema_version": 1,
+  "revision": "2026-10-14-script-verbatim-human-handoff-r4",
+  "authority": "explicit_user_request",
+  "delivery": {
+    "default": "local_edit_only",
+    "render_final_by_default": false,
+    "render_preview_by_default": false,
+    "export_project_by_default": false,
+    "package_media_by_default": false,
+    "external_output_requires_explicit_user_request": true,
+    "standalone_material_export": true,
+    "manual_project_material_export": true,
+    "video_format": "mp4",
+    "video_codec": "H264",
+    "existing_output": "skip_and_report",
+    "human_handoff": true
+  },
+  "project": {
+    "identity": "script_title",
+    "one_project_per_script": true,
+    "episode_structure": "one_timeline_per_episode",
+    "new_project_name": "script_title_original_display_name_no_prefix_date_or_range",
+    "timeline_name": "episode_number_no_padding",
+    "media_bin_name": "episode_number_no_padding",
+    "media_bin_parent": "project_root",
+    "reuse_identity": "native_uid",
+    "unknown_same_name": "verify_do_not_auto_adopt_or_overwrite",
+    "existing_bound_project_name": "preserve",
+    "split_only_on_explicit_user_request": true,
+    "editor_assignment_creates_project": false,
+    "same_timeline": "verify_and_reuse_never_duplicate_append",
+    "preserve_manual_edits": true
+  },
+  "libraries": {
+    "first_install_prompt_if_missing": true,
+    "fields": [
+      "music_library",
+      "sfx_library"
+    ],
+    "reuse_valid_user_paths": true,
+    "missing_library_is_ready": false
+  },
+  "tail": {
+    "target": "tail_video_index .mov overlay only",
+    "composite_mode": "Screen",
+    "readback_required": true,
+    "on_failure": "record_issue_continue_then_local_report"
+  },
+  "execution": {
+    "resolve_operations": "native_scripting_api_only",
+    "ui_automation": false,
+    "require_user_manual_operation": false,
+    "unsupported_action": "skip_explain_continue_other_work",
+    "unsupported_required_feature": "unsupported_incomplete_never_passed",
+    "unsupported_optional_action_blocks_release": false,
+    "technical_exit_zero_is_content_review_pass": false,
+    "continue_on_recoverable_issue": true,
+    "finish_all_requested_episodes": true,
+    "issue_markers": "report_only_new_tasks_legacy_binding_preserved",
+    "unresolved_is_success": false,
+    "host_unavailable": "persist_accurate_state_continue_independent_work",
+    "retry_limit": 1,
+    "quality_issue_handoff": "delivered_with_warnings_in_local_report",
+    "perfect_first_pass_required": false
+  },
+  "efficiency": {
+    "read_rules_once_per_batch": true,
+    "reuse_hash_bound_evidence": true,
+    "model_review": "exception_windows_only",
+    "full_review_by_default": false,
+    "independent_qa_agent_by_default": false,
+    "context_scope": "compact_current_episode_changed_evidence_only",
+    "native_snapshot_scope": "current_timeline_then_one_batch_audit",
+    "production_model": "gpt-6.1-sol",
+    "production_reasoning_effort": "high",
+    "creative_parallelism": 2,
+    "production_runs_regression_suite": false
+  },
+  "music_reuse": {
+    "scope": "same_script_across_episodes_and_batches",
+    "identity": "source_sha256_with_recoded_duplicates_reviewed_during_selection",
+    "priority": [
+      "story_suitability",
+      "different_unused_track"
+    ],
+    "necessary_repeat": "replace_first_else_mark_and_handoff",
+    "record_after": "native_source_ranges_verified_and_project_saved",
+    "script": "scripts/music_reuse.py"
+  },
+  "continuous_task_completion": {
+    "scope": "all_requested_episodes",
+    "intermediate_states_are_completion": false,
+    "requires_verified_saved_checkpoints": true,
+    "audio_review_default": "evidence_assisted",
+    "unlistened_audio": "truthful_pending_with_bound_transcript_and_extracted_audio",
+    "strict_listening": "explicit_user_request_and_capability_check_before_native_writes",
+    "creative_quality_is_separate": true,
+    "quality_delivery": "report_only",
+    "requires_persisted_review_report": true,
+    "model_decisions_continue_in_current_turn": true
+  }
+}

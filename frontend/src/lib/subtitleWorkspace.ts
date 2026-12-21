@@ -1,0 +1,125 @@
+export type SubtitleAction = "overview" | "parse_script" | "start" | "poll" | "recent" |
+  "commit" | "retry" | "cancel" | "cues" | "save_cue" | "adjust_tail" | "thumb";
+export type SubtitleMode = "subtitles" | "endframe" | "pipeline";
+export type WriteStage = "subtitle" | "endframe";
+
+export interface SubtitleResponse {
+  ok: boolean;
+  busy: boolean;
+  data?: unknown;
+  error?: string;
+}
+
+export interface Timeline {
+  id: string;
+  name: string;
+  fps: number;
+  episode: number | null;
+  kit_output: boolean;
+  audio_tracks: { index: number; name: string; enabled: boolean; clip_count: number }[];
+}
+
+export interface WorkspaceOverview {
+  project_id: string;
+  project_name: string;
+  timelines: Timeline[];
+  current_timeline: string | null;
+  presets: string[];
+  fallback: string | null;
+  fallback_ready: boolean;
+}
+
+export interface WorkspaceScript {
+  id: string;
+  filename: string;
+  episodes: { key: string; title: string }[];
+  mapping: Record<string, string>;
+}
+
+export interface Cue {
+  cue_idx: number;
+  text: string;
+  start_frame: number;
+  end_frame: number;
+  flags: { code: string; level: string; detail?: string; message?: string; script_text?: string }[];
+}
+
+export interface CueList {
+  cues: Cue[];
+  revision: number;
+  fps: number;
+}
+
+export interface TailPreview {
+  thumbnail_ready?: boolean;
+  frame_offset?: number;
+  freeze_duration?: number;
+  warnings?: string[];
+  frame_probe?: { checked?: boolean; black_frame_warning?: boolean; recommended_offset?: number };
+}
+
+export interface SubtitleEpisode {
+  ep_key: string;
+  timeline_name: string;
+  fps: number;
+  status: string;
+  error?: string;
+  audit: { warn_count?: number; error_count?: number };
+  plan: {
+    endframe: TailPreview;
+    subtitle?: {
+      warnings?: string[];
+      script_review?: { episode: string | null; lines: number; preserved: number; corrected: number };
+    };
+  };
+  result: {
+    subtitle?: { timeline_name?: string; written_cues?: number; skipped_error_cues?: number; review_markers?: number };
+    endframe?: { timeline_name?: string };
+  };
+  can_edit_subtitle: boolean;
+  can_commit_subtitle: boolean;
+  can_retry_endframe: boolean;
+  subtitle_writeback: { writable_cues: number | null; skipped_error_cues: number | null };
+}
+
+export interface SubtitleJobSummary {
+  job_id: string;
+  kind: SubtitleMode;
+  status: string;
+  project_name?: string;
+  created_at?: number;
+}
+
+export interface SubtitleJob extends SubtitleJobSummary {
+  episodes: SubtitleEpisode[];
+}
+
+export interface SubtitleEvent {
+  seq: number;
+  ep_key?: string;
+  message?: string;
+}
+
+export interface WorkspaceForm {
+  mode: SubtitleMode;
+  scriptPath: string;
+  script?: WorkspaceScript;
+  mapping: Record<string, string>;
+  tailPath: string;
+  track: string;
+  preset: string;
+  preRoll: string;
+  autoWrite: boolean;
+  separateVoice: boolean;
+}
+
+export const SUBTITLE_MODES: { value: SubtitleMode; label: string }[] = [
+  { value: "subtitles", label: "仅字幕" },
+  { value: "endframe", label: "仅尾帧" },
+  { value: "pipeline", label: "字幕＋尾帧" },
+];
+
+export const SUBTITLE_STATES: Record<string, string> = {
+  pending: "等待开始", queued: "等待处理", running: "制作中", preparing: "准备中",
+  committing: "正在写入", review: "待复核 / 写入", completed: "已完成", failed: "失败", cancelled: "已停止",
+};

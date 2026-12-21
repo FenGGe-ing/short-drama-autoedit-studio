@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "purpose": "Offline font, subtitle and end-frame template inventory.",
+  "profiles": {
+    "domestic": {
+      "font_id": "source_han_sans_cn_normal_v1",
+      "timeline_template": "assets/subtitle_profiles/domestic_native_v002.drt",
+      "subtitle_preset": "assets/subtitle_profiles/domestic_source.preset"
+    },
+    "overseas": {
+      "font_id": "noto_sans_sc_vf_2_04",
+      "timeline_template": "assets/subtitle_profiles/overseas_native_v002.drt",
+      "subtitle_preset": "assets/subtitle_profiles/overseas_source.preset"
+    }
+  },
+  "fonts": {
+    "source_han_sans_cn_normal_v1": {
+      "path": "assets/bundled/fonts/SourceHanSansCN-Normal.otf",
+      "family": "思源黑体 CN Normal",
+      "style": "Regular",
+      "registration_name": "Source Han Sans CN Normal (OpenType)",
+      "registration_aliases": [
+        "Source Han Sans CN Normal",
+        "思源黑体 CN Normal",
+        "SourceHanSansCN-Normal"
+      ],
+      "license": "assets/bundled/licenses/LICENSE-Apache-2.0.txt",
+      "license_id": "Apache-2.0",
+      "version": "1.000"
+    },
+    "noto_sans_sc_vf_2_04": {
+      "path": "assets/bundled/fonts/NotoSansSC-VF.ttf",
+      "family": "Noto Sans SC Medium",
+      "style": "Bold",
+      "registration_name": "Noto Sans SC (TrueType)",
+      "registration_aliases": [
+        "Noto Sans SC",
+        "Noto Sans SC Medium",
+        "NotoSansSC-VF"
+      ],
+      "license": "assets/bundled/licenses/OFL-NotoSansSC.txt",
+      "license_id": "OFL-1.1",
+      "version": "2.04;241114210130;non-release"
+    }
+  },
+  "tail": {
+    "path": "assets/bundled/tail_template.mov",
+    "provenance": "assets/bundled/tail-template-provenance.json",
+    "fps": 25,
+    "duration_frames": 55,
+    "duration_seconds": 2.2,
+    "video_size": [
+      1080,
+      1920
+    ],
+    "audio": "Original stereo PCM retained",
+    "redistribution_scope": "Existing user-owned private plugin migration; no public redistribution right inferred"
+  },
+  "licenses": [
+    "assets/bundled/licenses/LICENSE-Apache-2.0.txt",
+    "assets/bundled/licenses/OFL-NotoSansSC.txt"
+  ],
+  "files": {
+    "assets/bundled/fonts/NotoSansSC-VF.ttf": {
+      "sha256": "763146584cf0710223441356b4395e279021b0806c196614377a7a0174ae074a",
+      "size_bytes": 17773244
+    },
+    "assets/bundled/fonts/SourceHanSansCN-Normal.otf": {
+      "sha256": "df5ff3ec41c52fa0bf63239e4ac056bdba0f3ef6510c71ebe4dc3b78cbd2370b",
+      "size_bytes": 8344108
+    },
+    "assets/bundled/licenses/LICENSE-Apache-2.0.txt": {
+      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "size_bytes": 11358
+    },
+    "assets/bundled/licenses/OFL-NotoSansSC.txt": {
+      "sha256": "8c141a030d6293a8fb93a0a1dcfaaeffac55a46342a8a0f7bba4f150e9ec914c",
+      "size_bytes": 4376
+    },
+    "assets/bundled/tail-template-provenance.json": {
+      "sha256": "631a2fb89831384f611f0cee2be12f2ff9ede036bbc6406888e113b91d2d0293",
+      "size_bytes": 354
+    },
+    "assets/bundled/tail_template.mov": {
+      "sha256": "807d6f9960d2480418fad352380645856048aaf4f8bbcb07d95aec4a03773dab",
+      "size_bytes": 36020804
+    },
+    "assets/subtitle_profiles/domestic_native_v002.drt": {
+      "sha256": "e916d81792498b083db74ccc9d609e43005c2296ac60c2b3795dc7dac1e3421e",
+      "size_bytes": 22798
+    },
+    "assets/subtitle_profiles/domestic_source.preset": {
+      "sha256": "8778c3c1b2a1a7ee7f0de910b9343cdc5da783ee689036919da8a93a1e73d4e5",
+      "size_bytes": 288
+    },
+    "assets/subtitle_profiles/overseas_native_v002.drt": {
+      "sha256": "3a866aea36eccef046106e9e89770a1915dc4cb79aee5970ca423dedbb3af8fd",
+      "size_bytes": 22320
+    },
+    "assets/subtitle_profiles/overseas_source.preset": {
+      "sha256": "86cb94bd12915b861e5501a86d7ae9ebfc9f82a5e676ad8ab57b3e0b75c2462c",
+      "size_bytes": 253
+    }
+  }
+}
