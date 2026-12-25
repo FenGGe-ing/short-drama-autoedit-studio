@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import subprocess
+import time
 
 from native_media_preflight import _source_facts
 import resolve_edit
@@ -54,13 +55,32 @@ def new_timeline(project, episode, template, job=None):
     return timeline
 
 
+def _aac_seconds(job, key):
+    """ADTS format.duration is a bitrate estimate. Count decoded samples instead."""
+    probe=job.get('ffprobe') or Path(job['ffmpeg']).with_name('ffprobe.exe')
+    try:
+        result=subprocess.run([str(probe), '-v', 'error', '-select_streams', 'a:0', '-show_frames',
+                               '-show_entries', 'frame=nb_samples:stream=sample_rate', '-of', 'json', str(key)],
+                              capture_output=True, timeout=20, creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        if result.returncode or result.stderr.strip():
+            return None
+        data=json.loads(result.stdout)
+        rate=int(data['streams'][0]['sample_rate'])
+        samples=[int(frame['nb_samples']) for frame in data['frames']]
+        if rate>0 and samples and min(samples)>0:
+            return sum(samples)/rate
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, IndexError, OverflowError):
+        pass
+    return None
+
+
 def _complete_audio(item,key,job,durations):
     if not job.get('ffprobe') and not job.get('ffmpeg'):
         return False
     if key not in durations:
         from music_score import source_duration
-        durations[key]=source_duration(job,key)
-    source=_source_facts(item.GetClipProperty())
+        durations[key]=(_aac_seconds(job,key) if Path(key).suffix.lower()=='.aac' else source_duration(job,key))
+    source=_source_facts(item.GetClipProperty() or {})
     length=durations[key]
     return (source['media_kind']=='audio' and source['start']==0 and source['out'] is not None and source['fps'] and
             length is not None and length>0 and abs(source['out']/source['fps']-length)<=2/source['fps'])
@@ -92,12 +112,16 @@ def audio_media_items(pool, paths, job, durations, *, folder=None):
     return result
 
 
-def import_sources(pool, paths, job=None, *, reuse=(), library=None, folder=None, reuse_video=()):
+def import_sources(pool, paths, job=None, *, reuse=(), library=None, folder=None, reuse_video=(), optional=None):
     job=job or {}
     guard=job.get('_native_guard',lambda:None)
     reuse={clips.file_key(path) for path in reuse}
     durations={}
     library=library or {}
+    # Only a caller that owns an optional sound-effect cue may handle a failed
+    # read. Never turn a path, folder, digest or project identity error into a skip.
+    optional={} if optional is None else optional
+    check(optional.keys()<=reuse, '仅原文件音效允许在导入前替补')
     check(library.keys()<=reuse,'虚拟库原件缺少完整音频核验')
     bound={}
     available=audio_media_items(pool,reuse,job,durations,folder=folder)
@@ -129,14 +153,40 @@ def import_sources(pool, paths, job=None, *, reuse=(), library=None, folder=None
         if clip is None:
             if folder is not None:
                 source_bins.require_selected(pool, folder)
-            imported=check(pool.ImportMedia([str(path)]), '无法导入媒体 ' + str(path))
-            if key in library:
+            imported=pool.ImportMedia([str(path)])
+            if not imported and key in optional:
+                guard()
+                if folder is not None:
+                    source_bins.require_selected(pool,folder)
+                optional[key]='达芬奇未返回导入素材'
+                continue
+            check(imported, '无法导入媒体 ' + str(path))
+            if key in library or key in optional:
                 check(len(imported)==1,'虚拟库单个原件未能唯一导入')
             clip=imported[0]
             if folder is not None and clip.GetUniqueId() not in before:
                 _register_import(job,folder,clip,path)
-            if key in reuse:
-                check(_complete_audio(clip,key,job,durations), '达芬奇未读回完整的原始音频：'+str(path))
+            if key in reuse and not _complete_audio(clip,key,job,durations):
+                # Resolve can populate the native duration shortly after ImportMedia.
+                # Re-read the same handle once, without importing another copy.
+                if key in optional and durations.get(key):
+                    time.sleep(.12)
+                    guard()
+                if key not in optional or not _complete_audio(clip,key,job,durations):
+                    props=clip.GetClipProperty() or {}
+                    native=_source_facts(props)
+                    reason=(f"达芬奇未读回完整的原始音频：{path}（文件 {durations.get(key)} 秒，"
+                            f"媒体池 {native['start']}–{native['out']} 帧，帧率 {native['fps']}）")
+                    check(key in optional,reason)
+                    guard()
+                    actual=clip.GetClipProperty('File Path')
+                    check(actual and clips.file_key(actual)==key and (not props.get('File Path') or
+                          clips.file_key(props['File Path'])==key),'媒体路径与导入文件不符')
+                    if folder is not None:
+                        source_bins.require_selected(pool,folder)
+                        check(clip.GetUniqueId() in source_bins.members(folder),'未能在指定媒体夹核对音效')
+                    optional[key]=reason
+                    continue
         if job.get('_protected_media_uids') and clip.GetUniqueId() in job['_protected_media_uids']:
             job.setdefault('_shared_media_receipts',[]).append(dict(path=str(path),media_uid=clip.GetUniqueId(),mode='readonly_reuse'))
         actual=clip.GetClipProperty('File Path')
@@ -154,7 +204,7 @@ def import_sources(pool, paths, job=None, *, reuse=(), library=None, folder=None
             facts[key]['library_identity']=proof
         if key in durations:
             facts[key]['file_duration_s']=durations[key]
-    check(library.keys()<=sources.keys(),'部分虚拟库原件未导入')
+    check(library.keys()<=sources.keys()|{key for key,reason in optional.items() if reason},'部分虚拟库原件未导入')
     if folder is not None:
         guard()
         actual = source_bins.members(folder)
@@ -302,6 +352,32 @@ def _selected_audio(job,work,plan,facts):
             if not spec.get('requires_isolated_a1_check') or index in selected], selected
 
 
+def _import_audio(pool,folder,job,work,plan,selected,project_uid,timeline_uid):
+    from .effect_import import prepare
+    audio=plan['audio']
+    indices=[i for i,spec in enumerate(audio)
+             if selected is None or not spec.get('requires_isolated_a1_check') or i in selected]
+    active=[(selected or {}).get(i,audio[i]) for i in indices]
+    library=clips.library_identities(active,project_uid,timeline_uid)
+
+    def load(specs,proofs,optional):
+        return import_sources(pool,{Path(row['path']).resolve() for row in specs},job,
+                              reuse=_original_audio_paths(specs),folder=folder,library=proofs,optional=optional)
+
+    sources,facts,resolved,events=prepare(job,work,active,library,load,plan)
+    skipped=set()
+    if events:
+        # Keep the signed plan, original effect indices and fixed lanes intact.
+        audio=list(audio)
+        for i,prior,current in zip(indices,active,resolved):
+            if current is None:
+                skipped.add(i)
+            elif current is not prior:
+                audio[i]=current
+        plan=dict(plan,audio=audio)
+    return sources,facts,plan,skipped
+
+
 def _timeline_rows(job,work,plan,rows,*,selected=None):
     """Keep planned track assignments, including those of legacy resumed jobs."""
     if not any('isolated_sfx_index' in row for row in rows):
@@ -385,16 +461,15 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
     pool = project.GetMediaPool()
     folder = check(source_bins.find(pool.GetRootFolder(),episode),'无法回读本集媒体夹')
     source_bins.require_selected(pool,folder)
-    audio=plan.get('audio',[])
     sources, facts = import_sources(pool,paths,job,folder=folder,reuse_video=paths)
     active_audio,selected_effects = _selected_audio(job,work,plan,facts)
+    skipped_effects=set()
     if active_audio:
-        audio_sources,audio_facts=import_sources(
-            pool,{Path(row['path']).resolve() for row in active_audio},job,
-            reuse=_original_audio_paths(active_audio),folder=folder,
-            library=clips.library_identities(active_audio,project.GetUniqueId(),timeline_id))
+        audio_sources,audio_facts,plan,skipped_effects=_import_audio(
+            pool,folder,job,work,plan,selected_effects,project.GetUniqueId(),timeline_id)
         sources.update(audio_sources)
         facts.update(audio_facts)
+    audio=plan.get('audio',[])
     for source in sorted(pictures):
         guard()
         if current_mode:
@@ -402,7 +477,8 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
             protect_scaling(scale_report,source,sources[clips.file_key(source)],'source',job)
         else:
             scaling.apply(scale_report, source, sources[clips.file_key(source)], 'source')
-    rows, pairs, _, subtitles = clips.add_rows(plan, facts, selected_effects=selected_effects)
+    rows, pairs, _, subtitles = clips.add_rows(plan, facts, selected_effects=selected_effects,
+                                             skipped_effects=skipped_effects)
     isolated_tracks = {row['track'] for row in rows if row.get('voice_isolation',{}).get('enabled')}
     story_end = sum(picture['duration'] for picture,sound in pairs)
     check(story_end > 0, '正片没有有效画面')

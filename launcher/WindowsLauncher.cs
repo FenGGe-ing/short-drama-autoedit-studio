@@ -7,14 +7,14 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("自动剪辑工作台")]
 [assembly: AssemblyProduct("自动剪辑工作台")]
-[assembly: AssemblyDescription("自动剪辑工作台 v0.4.1-rc.14 便携启动器")]
+[assembly: AssemblyDescription("自动剪辑工作台 v0.4.1-rc.17 便携启动器")]
 [assembly: AssemblyVersion("0.4.1.0")]
 [assembly: AssemblyFileVersion("0.4.1.0")]
-[assembly: AssemblyInformationalVersion("v0.4.1-rc.14")]
+[assembly: AssemblyInformationalVersion("v0.4.1-rc.17")]
 
 internal static class WindowsLauncher
 {
-    private const string Title = "自动剪辑工作台 v0.4.1-rc.14";
+    private const string Title = "自动剪辑工作台 v0.4.1-rc.17";
 
     [STAThread]
     private static int Main(string[] args)

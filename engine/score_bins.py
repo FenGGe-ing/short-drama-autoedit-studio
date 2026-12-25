@@ -64,7 +64,7 @@ class ScoreBins:
             if not self.pool.SetCurrentFolder(previous) or _uid(self.pool.GetCurrentFolder()) != _uid(previous):
                 raise UnsafeScoreEdit('无法恢复原先选中的媒体夹')
 
-    def import_sources(self, paths, job, library=None):
+    def import_sources(self, paths, job, library=None, *, optional=None):
         from native.timeline import import_sources
 
         if not paths:
@@ -83,7 +83,7 @@ class ScoreBins:
                 check(self.pool.SetCurrentFolder(self.audio), f'无法选中「{self.audio_name}」分集媒体夹')
             check(_uid(self.pool.GetCurrentFolder()) == _uid(self.audio), '未选中目标分集媒体夹')
             sources, facts = import_sources(self, paths, dict(job, _native_guard=self.guard),
-                                            reuse=paths, library=library, folder=self.audio)
+                                            reuse=paths, library=library, folder=self.audio, optional=optional)
             self.guard()
             # Verify reused items as well as new imports. Neither is moved.
             self.audio_ids.update(_uid(item) for item in sources.values())
@@ -95,7 +95,7 @@ class ScoreBins:
     def _verify_audio(self):
         if self.audio is not None:
             audio = _child(self.pool.GetRootFolder(), self.audio_name)
-            check(audio and _uid(audio) == _uid(self.audio) and self.audio_ids and
+            check(audio and _uid(audio) == _uid(self.audio) and
                   self.audio_ids <= _members(audio),
                   f'未能在「{self.audio_name}」分集媒体夹内确认本次配乐音效素材')
 
@@ -105,7 +105,9 @@ class ScoreBins:
             raise UnsafeScoreEdit('导入音频时已切换媒体夹，已暂停写入')
         self.guard()
         imported = self.pool.ImportMedia(paths) or []
-        check(len(imported) == len(paths), '达芬奇未能逐一导入配乐音效素材')
+        # Empty results are classified by the caller for each individual source.
+        if imported:
+            check(len(imported) == len(paths), '达芬奇未能逐一导入配乐音效素材')
         return imported
 
     def archive(self, draft):

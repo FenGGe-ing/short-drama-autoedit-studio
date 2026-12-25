@@ -580,6 +580,31 @@ class ManualTimelineSelectionTests(unittest.TestCase):
         self.editor.prepare(([str(path)],[]))
         return new,(dict(isolation={},frames=100),[spec])
 
+    def test_no_readable_new_effect_keeps_old_clip_and_saves_the_score_copy(self):
+        from native import clips
+        path=self.work/'whoosh.aac'
+        path.touch()
+        key=clips.file_key(path)
+        spec=dict(role='sfx',sfx_reference='original',path=str(path),library_source=str(path),
+                  source_in_s=0,source_out_s=.4,library_source_in_s=0,library_source_out_s=.4,
+                  record_start_s=.8,record_length_frames=10,gain_db=-8.)
+        def partial(*args,optional,**kwargs):
+            self.assertEqual(optional,{key:None})
+            optional[key]='媒体池返回截短音效'
+            return {},{}
+        self.patch('native.timeline.import_sources',side_effect=partial)
+        self.state['tracks'][5]=track('audio',5,'音效 1',item('old-effect','previous.wav','audio',5,start=10,end=25))
+        self.editor.prepare(([],['previous.wav']))
+        self.assertEqual([row['uid'] for row in self.editor.selection['remove']],['old-effect'])
+        result,kept=self.editor.apply(dict(isolation={},frames=100),[spec])
+        self.assertEqual(kept,[])
+        self.assertEqual(result['sound_effects'],0)
+        self.assertIn('跳过 1 处',result['sfx_note'])
+        self.assertEqual(self.editor.import_events[0]['action'],'skip')
+        self.draft.DeleteClips.assert_not_called()
+        self.pool.AppendToTimeline.assert_not_called()
+        self.manager.SaveProject.assert_called_once()
+
     def test_changed_original_sfx_is_stopped_before_copy_edits(self):
         import hashlib
         path=self.work/'replace.wav'
@@ -865,6 +890,28 @@ class ManualTimelineSelectionTests(unittest.TestCase):
         self.assertNotIn(self.draft, self.timelines)
         self.manager.SaveProject.assert_not_called()
 
+    def test_music_only_captures_retained_effects_separately_from_dialogue(self):
+        from score_workspace_worker import EditCopy
+
+        self.editor = EditCopy({'timeline_id': 'chosen', 'project_id': 'project', 'include_sfx': False},
+                               self.editor.progress, self.editor.job)
+        self.state['tracks'][1] = track('audio', 1, '原声', item('voice', 'voice.wav', 'audio', 1))
+        self.state['tracks'][3] = track('audio', 3, '配乐 1', item('music', 'old.mp3', 'audio', 3))
+        self.state['tracks'][5] = track('audio', 5, '音效 1', item('effect', 'old.wav', 'audio', 5))
+        calls = []
+
+        def capture(app, project, draft, work, baseline, selection, needs, guard, cancel, **kwargs):
+            guard()
+            calls.append([item['uid'] for item in selection['source']])
+            return {'audio': work / 'mix.wav'}
+
+        with mock.patch('score_reference.capture', side_effect=capture):
+            references = self.editor.prepare(([], []))
+        self.assertEqual(calls, [['voice'], ['effect']])
+        self.assertEqual(references['retained_mix'], self.work / '保留混音' / 'mix.wav')
+        self.assertNotEqual(references['audio'], references['retained_mix'])
+        self.draft.DeleteClips.assert_not_called()
+
     def test_sfx_only_retains_old_effects_when_no_new_effects_pass_verification(self):
         from score_workspace_worker import EditCopy
 
@@ -1098,7 +1145,10 @@ class BatchWorkerTests(unittest.TestCase):
                 default = 'sound_library.default_sfx_candidates' if include_music else 'sound_library.library'
                 music_lookup = nullcontext() if include_music else mock.patch(
                     'music_score.candidate_paths', side_effect=PermissionError('音乐候选不可访问'))
+                # This fixture models a workbench with no bundled favorites.
+                # Its library belongs to the temporary app, not the test runner.
                 with mock.patch(default, side_effect=PermissionError('未选素材库不可访问')) as unused, \
+                        mock.patch('score_workspace_worker.APP', root), \
                         music_lookup, mock.patch.dict('os.environ', {}), \
                         mock.patch('sound_library.DEFAULT_SFX_CATALOG', root/'不存在.sqlite'), \
                         mock.patch('edit_job.bundled_model_profile', return_value={'model':'Qwen4.gguf'}), \

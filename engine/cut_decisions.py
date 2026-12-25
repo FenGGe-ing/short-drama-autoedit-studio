@@ -556,8 +556,10 @@ def sound(job,work,lines,cues,clock,report,dialogue_segments=None,original_gain_
         job=with_score_clock(job,report)
         from score_headroom import protect_score
         from music_balance import balance_score
-        protect_score(job,work,[*(dialogue_segments or ()),*existing_mix],output,clock,report)
-        balance_score(job,work,[*(dialogue_segments or ()),*existing_mix],output,clock,report)
+        dialogue = dialogue_segments or ()
+        protected = [*dialogue, *existing_mix]
+        protect_score(job,work,protected,output,clock,report)
+        balance_score(job,work,protected,output,clock,report,cues=cues,dialogue=dialogue)
         check_cancel(job,work)
     if not include_sfx:
         return output

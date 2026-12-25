@@ -268,6 +268,7 @@ class EditCopy:
         self.created=set()
         self.review_markers={}
         self.audio_review_receipt=None
+        self.import_events=[]
 
     def register(self,phase,*,result=None):
         entry=dict(state=phase,job_id=self.job_id,project_id=self.project_id,
@@ -341,14 +342,16 @@ class EditCopy:
                 guard=lambda:project_timeline(manager,self.project_id)
                 references=capture(app,project,draft,self.work,self.baseline,self.selection,needs,guard,self.cancel,
                                    ffprobe=self.job['ffprobe'],draft_id=self.draft_id)
-                if self.include_sfx and self.selection['retained_mix']:
+                # Music-only edits keep existing effects too. They belong in
+                # the peak check, never in the reference used to meter speech.
+                if self.selection['retained_mix']:
                     mix_work=self.work/'保留混音'
                     mix_work.mkdir()
                     mix_only=dict(self.selection,source=self.selection['retained_mix'],tail=[])
                     retained=capture(app,project,draft,mix_work,self.baseline,mix_only,
                                      dict(video=[],audio=True),guard,self.cancel,draft_id=self.draft_id)
                     references['retained_mix']=retained['audio']
-                    check(references['retained_mix'],'无法核实保留配乐的实际混音')
+                    check(references['retained_mix'],'无法核实保留音轨的实际混音')
                 self.active_guard(manager,permit_cancel=False)
                 state,_=inspect(project,draft)
                 if draft.GetName()!=self.draft_name or fingerprint(state)!=self.draft_fingerprint:
@@ -432,7 +435,6 @@ class EditCopy:
                    if not spec.get('requires_isolated_a1_check') or i in selected]
             self.cancel()
 
-        details=result_details(evidence.get('selection_summary',{}),specs)
         library=clips.library_identities(specs,self.project_id,self.draft_id)
         with resolve_session(self.job,self.work) as app:
             manager=app.GetProjectManager()
@@ -470,13 +472,30 @@ class EditCopy:
                         clips.set_voice_isolation(items[uid],settings)
                         clips.verify_voice_isolation(items[uid],settings)
                         self.isolation[uid]=settings
-                # A role can go empty after source-isolation checks. Never remove
-                # a previous score or effect when we have no replacement for it.
+                from native.effect_import import prepare
+                def load(rows,proofs,optional):
+                    return bins.import_sources({s['path'] for s in rows},self.job,proofs,optional=optional)
+                guard()
+                context=dict(dialogue_segments=evidence.get('dialogue',()),timeline_frames=evidence.get('frames'),
+                             sfx_mix_reference_tracks=evidence.get('existing_mix',()))
+                sources,facts,resolved,events=prepare(dict(self.job,**evidence.get('sfx_context',{})),
+                                                       self.work,specs,library,load,context)
+                specs=[s for s in resolved if s is not None]
+                summary=evidence.get('selection_summary',{})
+                skipped=sum(e['action']=='skip' for e in events)
+                if events and 'sfx' in summary:
+                    summary=dict(summary,sfx=dict(summary['sfx'],planned=summary['sfx']['planned']-skipped))
+                details=result_details(summary,specs)
+                if events:
+                    self.import_events=events
+                    notice=f'音效导入替补 {len(events)-skipped} 处，跳过 {skipped} 处'
+                    details['sfx_note']='。'.join(filter(None,[details.get('sfx_note'),notice]))
+                # Re-evaluate removals after checking imports. Keep previous
+                # effects if no new effect can be written safely.
                 replacements={spec['role'] for spec in specs}
                 selected_removals=[row for row in self.selection['remove']
                                    if row['score_role'] in replacements]
                 guard()
-                sources,facts=bins.import_sources(paths,self.job,library)
                 rows=native_rows(specs,facts,state,dict(self.selection,remove=selected_removals),
                                  attacks=evidence.get('native_attacks'))
                 slots={row['track'] for row in rows}
@@ -700,6 +719,9 @@ def run_item(editor,library):
     editor.cancel()
     progress.publish('preparing_write','正在核对副本、轨位和素材文件',70)
     result,specs=editor.apply(evidence,specs)
+    if getattr(editor,'import_events',None):
+        report['sfx_import_events']=editor.import_events
+        report['warnings'].extend(event['message'] for event in editor.import_events)
     if editor.include_music:
         remember_music(editor.job,specs)
     if editor.include_sfx:

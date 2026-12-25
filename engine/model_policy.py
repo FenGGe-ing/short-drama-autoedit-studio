@@ -52,6 +52,25 @@ def local_scoring(job):
                 and not is_api(profile) and _bundled(profile))
 
 
+def host_profile(job):
+    """Attach runtime controls only to our host, never to saved jobs or decision keys."""
+    profile = job.get('model_profile')
+    if (not profile or job.get('model_profile_file') or is_api(profile)
+            or profile.get('_analysis_mode') not in CONTEXT or not _bundled(profile)):
+        return profile
+    return dict(profile, _edit_local=not job.get('_score_workspace'),
+                _host_cancel=job.get('_cancel_file'))
+
+
+def placement_overrides(args):
+    """The portable host only honors the last -ot, so combine the intended placements."""
+    overrides = [args[i+1] for i,v in enumerate(args[:-1]) if v == '-ot']
+    if len(overrides)<2:
+        return list(args)
+    values = [v for i,v in enumerate(args) if v!='-ot' and (not i or args[i-1]!='-ot')]
+    return [*values, '-ot', ','.join(overrides)]
+
+
 def _server_args(arguments, mode, *, scoring=False):
     # Remove both split and --option=value forms, including duplicate legacy flags.
     args = []
@@ -66,12 +85,7 @@ def _server_args(arguments, mode, *, scoring=False):
     # A batch uses one host. Per-request budgets below can be smaller, including zero.
     ceiling = BUDGET['low' if mode == 'balanced' else 'xhigh']
     if scoring:
-        # The portable host only honors the last repeated -ot. Pass both
-        # original overrides in one option, without changing custom profiles.
-        overrides = [args[i+1] for i,v in enumerate(args[:-1]) if v == '-ot']
-        if len(overrides)>1:
-            args = [v for i,v in enumerate(args) if v!='-ot' and (not i or args[i-1]!='-ot')]
-            args.extend(['-ot', ','.join(overrides)])
+        args = placement_overrides(args)
     return args + ['--ctx-size', str(CONTEXT[mode]),
                    '--reasoning', 'on', '--reasoning-budget', str(ceiling)]
 

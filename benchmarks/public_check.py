@@ -45,11 +45,11 @@ def main():
         if checked % 2500 == 0 or meta["bytes"] > 3 * 1024**3:
             print(f"已核对 {checked:,} 个文件，{total/1024**3:.2f} GiB", flush=True)
     if bad:
-        print(f"有 {len(bad)} 个文件缺失或变化，请从完整公测包重新复制。")
+        print(f"有 {len(bad)} 个文件缺失或变化，请核对公测完整包和对应版本的累计更新。")
         print("\n".join(bad[:20]))
         return 1
     launcher = home / manifest["launcher"]
-    if launcher.name != "自动剪辑_v0.3.0.exe" or launcher.parent != home:
+    if launcher.name != "自动剪辑.exe" or launcher.parent != home:
         raise ValueError("启动入口不符。")
     proc = subprocess.run([str(launcher), "--check"], cwd=home, timeout=60,
                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

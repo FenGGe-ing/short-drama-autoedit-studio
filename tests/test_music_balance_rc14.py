@@ -50,9 +50,9 @@ class NativeBody(unittest.TestCase):
 
     def test_body_not_tallest_peak_and_idempotent(self):
         self.source[350171,1] = .29
-        self.assertAlmostEqual(self.balance()['after']['p50_dbfs'],-10.,delta=.11)
+        self.assertAlmostEqual(self.balance()['after']['p50_dbfs'],-15.,delta=.11)
         self.assertEqual(len(self.rows),1)
-        self.assertEqual(self.rows[0]['gain_db'],6.)
+        self.assertEqual(self.rows[0]['gain_db'],1.)
         snapshot=copy.deepcopy((self.rows,self.report))
         self.balance()
         self.assertEqual(snapshot,(self.rows,self.report))
@@ -60,7 +60,7 @@ class NativeBody(unittest.TestCase):
     def test_peak_during_voice_only_costs_one_region(self):
         at = 200*mb.STEP
         self.voice[at:at+10] = .76
-        self.assertAlmostEqual(self.balance()['after']['p50_dbfs'],-10.,delta=.11)
+        self.assertAlmostEqual(self.balance()['after']['p50_dbfs'],-15.,delta=.11)
         self.assertEqual(len(self.rows),3)
         self.assertEqual(len(checked_transitions([_window(r) for r in self.rows],'配乐')),2)
         for t in self.rows:
@@ -71,7 +71,11 @@ class NativeBody(unittest.TestCase):
         level=preview.effect_mix_window(self.job,self.rows,0,self.frames)
         self.assertLess(np.max(np.abs(level+self.voice)),.96)
         self.assertLess(np.max(abs(np.diff(level[:,0]))),.0001)
-        self.assertGreater(level.min(),.15)
+        # The ten-sample pulse has a +0.18 dBTP peak at the original
+        # reference. Let the middle clip duck, keeping the two sides at -15.
+        self.assertEqual([self.rows[i]['gain_db'] for i in (0,-1)], [1.,1.])
+        self.assertGreater(level.min(),.095)
+        self.assertLess(np.max(abs(mb._interpolate(level+self.voice, np.array([200])))),.976)
 
     def test_tail_left_at_reference_even_when_template_is_loud(self):
         self.frames-=32
@@ -80,7 +84,7 @@ class NativeBody(unittest.TestCase):
         self.song['native_fades']['fade_out']=18
         self.cue['fade_out_s']=.72
         self.balance()
-        self.assertGreater(self.rows[0]['gain_db'],5.)
+        self.assertEqual(self.rows[0]['gain_db'],1.)
         self.assertEqual(self.rows[-1]['gain_db'],0.)
         self.assertEqual(self.rows[-1]['closing_fade'],self.song['closing_fade'])
         self.assertTrue(all(preview._frame_range(r)[1]<=self.frames-23 for r in self.rows[:-1]))

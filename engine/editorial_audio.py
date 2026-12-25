@@ -318,6 +318,29 @@ def _editorial_spec(choice,path,spot,family,strength,level,extra):
                  **level,**extra)
 
 
+def import_replacement(job, previous, asset):
+    """Re-measure a comparable favorite inside the already approved cue window."""
+    path=asset['path']
+    at=previous['attack_frame']
+    first=round(previous['record_start_s']*FPS)
+    stop=first+previous['record_length_frames']
+    if not first<=at<stop:
+        return None
+    family,strength=previous['effect_family'],previous['strength']
+    choice=_excerpt(_approved_profile(job,path,asset),at,first,stop,family,strength,asset=asset)
+    if not choice or not (first<=choice['first']<=at<choice['stop']<=stop):
+        return None
+    spot=dict(effect=previous['event_type'],frame=at,id=previous.get('sfx_beat',''))
+    extra={key:previous[key] for key in ('track','accent_on_speech','accent_speech_ranges') if key in previous}
+    extra.update(requires_isolated_a1_check=True,asset_id=asset['id'],library_catalog_id=asset['catalog_id'],
+                 library_sha256=asset['sha256'],library_canonical_sha256=asset['canonical_sha256'],
+                 library_provenance=dict(path=str(path),sha256=asset['sha256'],match='sha256',category=asset['group']))
+    # The caller must run source_effects on this provisional level before use.
+    level=provisional_level(choice)
+    level['sfx_target_dbfs']=min(level['sfx_target_dbfs'],previous.get('sfx_target_dbfs',level['sfx_target_dbfs']))
+    return _editorial_spec(choice,path,spot,family,strength,level,extra)
+
+
 def _fit_in_mix(job, mix, variants, frames, *, on_speech=False, prefer_tone=False, narrative=False, attempts=None):
     reason=ValueError('没有适合这处混音余量的音效')
     best=None

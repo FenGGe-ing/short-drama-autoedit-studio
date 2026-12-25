@@ -440,7 +440,11 @@ class NativeSourceEdges(unittest.TestCase):
         import native_export
         old = Path(__file__).parent / "previous" / "engine/resolve_components/scripts"
         job = {"plugin_scripts": str(old)}
-        self.assertEqual(native_export._executor_scripts(job), ENGINE / "resolve_components/scripts")
+        # A portable overlay can run this suite from a separate test tree.
+        # Match the active native engine and its actual Resolve validator.
+        expected = Path(clips.__file__).resolve().parents[1] / "resolve_components/scripts"
+        self.assertEqual(Path(redit.__file__).resolve().parent, expected)
+        self.assertEqual(native_export._executor_scripts(job), expected)
         self.assertEqual(job["plugin_scripts"], str(old))
         external = Path(__file__).parent / "custom"
         self.assertEqual(native_export._executor_scripts(dict(plugin_scripts=str(external))), external.resolve())

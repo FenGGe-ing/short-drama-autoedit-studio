@@ -13,15 +13,16 @@ import re
 import socket
 import subprocess
 import time
+import urllib.error
 import urllib.request
 import uuid
 import wave
 from fractions import Fraction
 if __package__:
-    from . import model_answer, model_policy, model_transport
+    from . import local_inference, model_answer, model_policy, model_transport
     from .model_api import is_api
 else:
-    import model_answer, model_policy, model_transport
+    import local_inference, model_answer, model_policy, model_transport
     from model_api import is_api
 
 
@@ -596,7 +597,8 @@ class ModelPool:
 
     @contextmanager
     def use(self, root, cuda, profile, cache_root):
-        key = (root, cuda, json.dumps(model_identity(root, profile), sort_keys=True), cache_root)
+        key = (root, cuda, json.dumps(model_identity(root, profile), sort_keys=True), cache_root,
+               profile.get('_edit_local'), profile.get('_host_cancel'))
         if key != self.key:
             self.close()
             context = vision_session(root, self.work, cuda, profile=profile, cache_root=cache_root)
@@ -686,7 +688,8 @@ def task_model(job, work, cuda):
                 result = model_transport.request(profile, payload, Path(work))
             else:
                 if send is None:
-                    context=(pool.use(root,cuda,profile,None) if pool else vision_session(root,work,cuda,profile=profile))
+                    host = model_policy.host_profile(job) if cuda else profile
+                    context=(pool.use(root,cuda,host,None) if pool else vision_session(root,work,cuda,profile=host))
                     send=stack.enter_context(context)
                 result=send(route,payload)
             check = model_answer.assess(result, payload)
@@ -791,9 +794,71 @@ def _slow_prefill(result):
 
 
 @contextmanager
+def _edit_session(root, work, profile, cache_root):
+    """Keep one host across episodes. Change placement only between completed requests."""
+    with ExitStack() as stack:
+        send = placement = None
+        slow = fast = recoveries = 0
+        def request(route, data=None):
+            nonlocal send, placement, slow, fast, recoveries
+            previous = None
+            if (send is not None and slow >= 2 and recoveries < 2
+                    and (placement[0] > 512 or recoveries == 0 or fast >= 2)):
+                slow = 0
+                current = _gpu_memory_mib()
+                # A slow CPU, first image or heavy concurrent computation alone
+                # does not justify throwing away a healthy GPU cache.
+                if not placement[1] and current and current[0] < 1024:
+                    print(f'本地剪辑 · 长输入处理速度下降，可用显存 {current[0]} MiB。'
+                          '当前判断已完成，下一次请求将重新分配显存。', flush=True)
+                    recoveries += 1
+                    previous = placement
+                    send = None
+                    stack.close()
+            if send is None:
+                fast = slow = 0
+                memory = _gpu_memory_mib()
+                args, placement = local_inference.edit_arguments(profile, memory, previous=previous)
+                detail = f'{memory[0]} / {memory[1]} MiB' if memory else '读数不可用'
+                device = 'CPU' if placement[1] else 'GPU'
+                print(f'本地剪辑 · 可用显存 {detail} · 专家缓存 {placement[0]} MiB · 图像编码 {device}',flush=True)
+                send = stack.enter_context(_vision_process(root, work, True, profile, cache_root, args))
+            try:
+                result = send(route, data)
+            except urllib.error.HTTPError:
+                # The local host replied. A rejected payload is not a dead connection.
+                raise
+            except OSError:
+                # The picture pass may catch the error inside the same 'with'.
+                # Never hand the next shot a dead transport. The caller decides
+                # whether this particular item can be retried.
+                send = None
+                slow = 0
+                stack.close()
+                raise
+            if data is not None and not placement[1]:
+                # A cold first image can also be slow. Require a second slow
+                # sample unless this very host already sustained high rates
+                # and then lost more than half its throughput.
+                timing = model_answer.metrics(result,'timings')
+                rate = timing.get('prompt_per_second',0) if timing.get('prompt_n',0)>=1024 else 0
+                slow = slow+1 if 0<rate<100 else 0
+                if fast>=2 and 0<rate<70:
+                    slow = 2
+                if rate>=150:
+                    fast += 1
+            return result
+        yield request
+
+
+@contextmanager
 def vision_session(root, work, cuda, *, profile=None, cache_root=None):
     """Only one owned loopback server may be alive at a time."""
     arguments = (profile or {}).get('arguments', ())
+    if cuda and profile and profile.get('_edit_local') and '--moe-cache-mib' in arguments:
+        with _edit_session(root, work, profile, cache_root) as send:
+            yield send
+        return
     if not (cuda and profile and profile.get('_score_local') and '--moe-cache-mib' in arguments):
         with _vision_process(root,work,cuda,profile,cache_root,arguments) as send:
             yield send
@@ -835,6 +900,22 @@ def vision_session(root, work, cuda, *, profile=None, cache_root=None):
 def _vision_process(root, work, cuda, profile, cache_root, arguments):
     """Share the portable, loopback-only vision host with targeted shot checks."""
     process=None
+    def stop():
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=20)
+
+    def cancellation():
+        if __package__:
+            from .native.state import check_cancel
+        else:
+            from native.state import check_cancel
+        check_cancel({'_cancel_file':profile['_host_cancel']},work)
+
     try:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0)); port=sock.getsockname()[1]
@@ -879,9 +960,22 @@ def _vision_process(root, work, cuda, profile, cache_root, arguments):
                 timeout = max(150, data.get('max_tokens', 0) // 12)
                 if profile.get('_score_local'):
                     timeout = max(360,timeout)
-            with opener.open(req,timeout=timeout) as res:
-                result = json.load(res, object_pairs_hook=_unique_json_fields,
-                                   parse_float=_finite_json_number, parse_constant=_finite_json_number)
+            def receive(limit):
+                with opener.open(req,timeout=limit) as res:
+                    return json.load(res, object_pairs_hook=_unique_json_fields,
+                                     parse_float=_finite_json_number, parse_constant=_finite_json_number)
+
+            if data and cuda and profile.get('_edit_local'):
+                try:
+                    result = local_inference.request_with_progress(
+                        receive, work=work, timeout=timeout, stop=stop,
+                        check_cancel=cancellation if profile.get('_host_cancel') else None)
+                except TimeoutError:
+                    print(f'本地剪辑 · 等待模型 {time.perf_counter()-start:.0f} 秒后超时，'
+                          '本次判断未完成。', flush=True)
+                    raise
+            else:
+                result = receive(timeout)
             if data is not None:
                 check = model_answer.assess(result, data)
                 _local_timing(work, profile, data, result, check, time.perf_counter() - start)
@@ -892,11 +986,16 @@ def _vision_process(root, work, cuda, profile, cache_root, arguments):
                 if cache and check['reusable']:
                     _save_answer(cache, result)
             return result
+        watch_cancel = cuda and profile.get('_edit_local') and profile.get('_host_cancel')
+        if watch_cancel:
+            cancellation()
         with (work/"vision_backend.log").open("a",encoding="utf8") as log:
             process=subprocess.Popen(args,cwd=exe.parent,stdout=log,stderr=subprocess.STDOUT,
                                      creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
             deadline=time.monotonic()+90
             while time.monotonic()<deadline:
+                if watch_cancel:
+                    cancellation()
                 if process.poll() is not None: raise RuntimeError("本地视觉模型进程退出")
                 try:
                     if request("/health").get("status")=="ok": break
@@ -905,14 +1004,7 @@ def _vision_process(root, work, cuda, profile, cache_root, arguments):
             else: raise RuntimeError("本地视觉模型未就绪")
             yield request
     finally:
-        if process is not None:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=20)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=20)
+        stop()
 
 
 def _valid_visual_decision(decision):

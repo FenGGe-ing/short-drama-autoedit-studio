@@ -136,6 +136,13 @@ def review_note(work, job, edit, *, audio_fields=None):
         font=verified_templates.get('font_dependency',{})
         if font.get('warning'):
             warnings=[*warnings,font['warning']]
+    recovery=work/'resolve'/'音效导入核对.json'
+    changes=json.loads(recovery.read_bytes())['events'] if recovery.is_file() else []
+    changed={(e['original'],e['frame']) for e in changes}
+    if changes:
+        skipped=sum(e['action']=='skip' for e in changes)
+        message+=f' 音效导入替补 {len(changes)-skipped} 处，跳过 {skipped} 处。'
+        warnings=[*warnings,*(e['message'] for e in changes)]
     lines = [job['title']+' 第'+job['episode']+'集', message,
              ('分集已追加到选中的当前工程，原时间线保留；保存后已原生读回核对，另存独立工程备份。'
               if job.get('project_mode','new')=='current' else '工程已在本机达芬奇重新导入，分集时间线及可编辑字幕已核对。'),
@@ -158,6 +165,8 @@ def review_note(work, job, edit, *, audio_fields=None):
     if effects or post.get('events'):
         lines.extend(['','音效落点（时码从片头起算）'])
         for row in effects:
+            if (row.get('library_source'),row['record_frame']) in changed:
+                continue
             name=Path(row['library_source']).stem if row.get('library_source') and row['status']=='added' else '保留同期声'
             lines.append(f'{row["record_frame"]/25:06.2f} 秒  第{row["line"]}句附近  {name}')
         labels={'added':'隔离后补入','source_retained':'隔离后原声保留','held':'等待可靠的隔离证据'}
@@ -165,6 +174,8 @@ def review_note(work, job, edit, *, audio_fields=None):
             lines.append('按原声判断以下落点。人声分离后的动作声请在时间线上试听。')
             labels={'added':'补入音效','source_retained':'原声已有，未叠加','held':'原声依据不足或位置冲突，未添加'}
         for row in post.get('events',()):
+            if (row.get('library_source'),row['frame']) in changed:
+                continue
             name=labels[row['status']]
             asset=Path(row['library_source']).stem if row.get('library_source') else ''
             lines.append(f'{row["frame"]/25:06.2f} 秒  {name}  {asset}')

@@ -169,9 +169,27 @@ def public_plan(media, exchange, vc_kit, scratch):
     files.update(vc)
     files.update(fx)
     files[DB] = db
+    public_application(files, bp.VERSION, len(fx), count=count)
+    for path, asset in files.items():
+        if (path.parts[0] in ('engine','ui_dist') or path in vc or path in fx
+                or len(path.parts)==1 or path.name=='portable_check.py'):
+            checks[path.as_posix()] = br.info(asset)
+    return files, checks, models
+
+
+def public_application(files, version, effects, *, count=None, notes=''):
+    """Apply the same public resource, documentation and verifier layout to both builds."""
     public_resources(files)
     page = (HERE/'公测使用说明.md').read_text(encoding='utf-8-sig')
-    page = page.replace('{{version}}', bp.VERSION).replace('{{records}}',f'{count:,}').replace('{{effects}}',str(len(fx)))
+    if count is None:
+        # A cumulative update must never re-seed or inspect an installed library.
+        page = page.replace('公测完整免安装版', '公测免安装版')
+        page = page.replace('初始导入 {{records}} 条', '更新保留已导入的')
+    else:
+        page = page.replace('{{records}}', f'{count:,}')
+    page = page.replace('{{version}}', version).replace('{{effects}}', str(effects))
+    if notes:
+        page = page.rstrip() + '\n\n' + notes.strip() + '\n'
     files[Path('使用说明.md')] = page.encode('utf-8')
     files[Path('公测先读.txt')] = page.replace('# ', '').replace('#', '').replace('\n','\r\n').encode('utf-8-sig')
     files[Path('runtime/portable_check.py')] = HERE/'public_check.py'
@@ -179,11 +197,6 @@ def public_plan(media, exchange, vc_kit, scratch):
         '@echo off\r\nsetlocal\r\nchcp 65001 >nul\r\n'
         '"%~dp0runtime\\python\\python.exe" -I -B -X utf8 "%~dp0runtime\\portable_check.py"\r\n'
         'set "check_result=%errorlevel%"\r\npause\r\nexit /b %check_result%\r\n').encode('ascii')
-    for path, asset in files.items():
-        if (path.parts[0] in ('engine','ui_dist') or path in vc or path in fx
-                or len(path.parts)==1 or path.name=='portable_check.py'):
-            checks[path.as_posix()] = br.info(asset)
-    return files, checks, models
 
 
 def stage_public(dest, media, exchange, vc_kit, *, runtime_cache=None):

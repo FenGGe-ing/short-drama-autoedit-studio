@@ -225,7 +225,7 @@ def library_row(spec, source, track, at, duration, *, timeline_fps=25):
     return row
 
 
-def add_rows(plan, metadata, *, selected_effects=None):
+def add_rows(plan, metadata, *, selected_effects=None, skipped_effects=()):
     rows=[]
     offset=0
     names=role_tracks(plan)
@@ -315,6 +315,9 @@ def add_rows(plan, metadata, *, selected_effects=None):
         check([row['track_index'] for row in source_windows]==assignments,'原生同期声切点与分轨计划不符')
     ends={}
     for index,spec in enumerate(plan.get("audio",[])):
+        if index in skipped_effects:
+            check(spec.get('role')=='sfx' and spec.get('sfx_reference')=='original','只有原文件音效允许缺省')
+            continue
         # Preserve the accepted plan's track mapping and effect indices even
         # when some deferred cues were rejected before importing their media.
         if (selected_effects is not None and spec.get('requires_isolated_a1_check')

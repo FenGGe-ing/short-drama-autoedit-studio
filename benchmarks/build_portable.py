@@ -11,7 +11,7 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_release import (APPLICATION_ESSENTIAL, BASELINE, MANIFEST, RELEASES, SOURCE, VOICE_ESSENTIAL,
+from build_release import (APPLICATION_ESSENTIAL, BASELINE, LAUNCHER, MANIFEST, RELEASES, SOURCE, VOICE_ESSENTIAL,
                            application_files, files_at, info, json_bytes)
 from build_ui_update import (VERSION, verify_glass_source,
                              verify_source_hygiene, verify_ui_version)
@@ -19,7 +19,6 @@ import portable_delta
 
 
 FOLDER_NAME = f'自动剪辑工作台_{VERSION}_免安装'
-LAUNCHER = '自动剪辑_v0.3.0.exe'  # Stable entry point for this portable release line.
 FULL_MANIFEST = '完整文件校验.json'
 ICON = SOURCE/'launcher/app_icon.ico'
 QWEN4_ROOT = Path('autoedit/qwen4')

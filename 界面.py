@@ -16,7 +16,7 @@ import time
 from uuid import uuid4
 
 
-APP_VERSION = "v0.4.1-rc.14"
+APP_VERSION = "v0.4.1-rc.17"
 APP_TITLE = "自动剪辑工作台"
 APP_USER_MODEL_ID = "AutoEdit.Studio.Desktop"
 
