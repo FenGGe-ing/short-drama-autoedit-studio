@@ -17,7 +17,8 @@ from .config import AppConfig, DATA_DIR, LLMSettings, ProfileConfig, SUBTITLE_DR
 from .config import load_app_config, load_fallback_subtitle_preset
 from .core.pipeline_combo import plan_subtitled_endframe
 from .core.pipeline_endframe import execute_endframe, plan_endframe
-from .core.pipeline_subtitles import refresh_script_references, subtitle_has_error
+from .core.pipeline_subtitles import _GENERATED_CUE_SOURCES, refresh_script_references, subtitle_has_error
+from .core.reference_context import episode_lines
 from .core.resolve_bridge import ResolveBridge, ResolveConnectionError
 from .core.script_parser import SCRIPT_REFERENCE_VERSION, parse_script_text
 from .core.timeline_capture import image_digest
@@ -230,13 +231,16 @@ class KitService:
             timelines = self.bridge.list_timelines()
         except ResolveConnectionError:
             timelines = []
-        return {**script, "mapping": match_script_episodes(script["episodes"], timelines)}
+        public = {k: v for k, v in script.items() if k not in ("raw_text", "speakers")}
+        return {**public, "mapping": match_script_episodes(script["episodes"], timelines)}
 
     def _saved_script(self, script_id: str) -> dict[str, Any] | None:
         script = self.store.get_script(script_id)
         if script and script["raw_text"]:
             projection = parse_script_text(script["filename"], script["raw_text"])
-            script.update({key: projection[key] for key in ("episodes", "episode_titles", "unassigned")})
+            script = {**script, **{key: projection[key] for key in (
+                "episodes", "episode_titles", "unassigned", "speakers",
+            )}}
         return script
 
     def _script(self, script_id: str) -> dict[str, Any]:
@@ -351,6 +355,7 @@ class KitService:
             "project_id": timeline_set["project_id"], "project_name": timeline_set["project_name"],
             "profile": profile.to_dict(), "script_id": script_id, "script_mapping": mapping,
             "script_episodes": script["episodes"], "script_reference_version": SCRIPT_REFERENCE_VERSION,
+            "script_speakers": script.get("speakers", {}),
             "hotwords": self._hotwords(payload.get("hotwords", script["hotwords"])),
             "dialogue_tracks": tracks, "vocal_separation": bool(payload.get("vocal_separation", profile.subtitle.vocal_separation)),
             "use_llm": use_llm, "overlay_media_pool_id": payload.get("overlay_media_pool_id"),
@@ -494,14 +499,16 @@ class KitService:
         writeback = plan.get("subtitle_writeback", {})
         editable = bool(plan.get("subtitle")) and episode["status"] in {"review", "completed"}
         pending = writeback.get("pending_changes", False)
-        writable = writeback.get("writable_cues")
+        blocked = writeback.get("blocked_error_cues", 0)
+        writable = 0 if blocked else writeback.get("writable_cues")
         return {
             "can_edit_subtitle": editable,
             "can_commit_subtitle": editable and writable != 0 and (pending or not episode["result"].get("subtitle")),
-            "subtitle_review_pending": bool(pending or audit.get("error_count") or audit.get("warn_count")),
+            "subtitle_review_pending": bool(blocked or pending or audit.get("error_count") or audit.get("warn_count")),
             "subtitle_writeback": {
                 "writable_cues": writable,
                 "skipped_error_cues": writeback.get("skipped_error_cues"),
+                **({"blocked_error_cues": blocked} if blocked else {}),
                 "pending_changes": pending,
             },
         }
@@ -511,13 +518,27 @@ class KitService:
         return cue["start_frame"], cue["end_frame"], cue["text"]
 
     @classmethod
-    def _update_subtitle_writeback(cls, episode: dict[str, Any], cues: list[dict[str, Any]]) -> None:
+    def _update_subtitle_writeback(
+        cls, episode: dict[str, Any], cues: list[dict[str, Any]], *, incomplete: int = 0,
+    ) -> str | None:
         writeback = episode["plan"].setdefault("subtitle_writeback", {})
+        timeline = episode["plan"].get("subtitle", {}).get("timeline", {})
+        blocked = incomplete
+        if timeline.get("require_complete_subtitles"):
+            blocked = max(blocked, sum(
+                cue.get("source") in _GENERATED_CUE_SOURCES and subtitle_has_error(cue) for cue in cues
+            ))
         rows = [list(cls._cue_row(cue)) for cue in cues if not subtitle_has_error(cue)]
         writeback.update(
-            writable_cues=len(rows), skipped_error_cues=len(cues) - len(rows),
-            pending_changes="published_rows" in writeback and rows != writeback["published_rows"],
+            writable_cues=0 if blocked else len(rows),
+            skipped_error_cues=0 if blocked else len(cues) - len(rows),
+            pending_changes="published_rows" in writeback and (bool(blocked) or rows != writeback["published_rows"]),
         )
+        if blocked:
+            writeback["blocked_error_cues"] = blocked
+            return f"有 {blocked} 条自动字幕存在错误。为避免漏字，已暂停整集写回，请在字幕审校中修正后再写回。"
+        writeback.pop("blocked_error_cues", None)
+        return None
 
     def get_cues(self, job_id: str, ep_key: str, flagged_only: bool = False) -> dict[str, Any]:
         with self._gate:
@@ -576,7 +597,13 @@ class KitService:
         if self._has_legacy_script_reference(params) and not has_dialogue_snapshot:
             script = self._saved_script(params["script_id"]) if params.get("script_id") else None
             episodes = script["episodes"] if script and script["raw_text"] else {}
-        return episodes.get(str(key), [])
+        if "script_speakers" not in params:
+            return episodes.get(str(key), [])
+        review = episode.get("plan", {}).get("subtitle", {}).get("script_review", {})
+        return episode_lines(
+            episodes, key, params["script_speakers"], params.get("hotwords", ()),
+            selection=review.get("neighbor_lines"),
+        )
 
     def patch_cues(self, job_id: str, ep_key: str, payload: dict[str, Any]) -> dict[str, Any]:
         edits = payload.get("edits", payload.get("cues", payload.get("updates", [])))
@@ -598,6 +625,7 @@ class KitService:
                 raise KitError(409, "STALE_CUE_REVISION", "字幕已更新，请重新载入后再修改。")
             original = self.store.get_cues(job_id, ep_key)
             writeback = episode["plan"].setdefault("subtitle_writeback", {})
+            was_blocked = bool(writeback.get("blocked_error_cues"))
             if episode["result"].get("subtitle") and "published_rows" not in writeback:
                 # Older versions wrote the complete draft and locked it against further edits.
                 writeback["published_rows"] = [list(self._cue_row(cue)) for cue in original]
@@ -612,8 +640,15 @@ class KitService:
                 raise KitError(422, "INVALID_CUE_EDIT", str(exc)) from exc
             if "review_state" in updated:
                 episode["plan"]["subtitle"]["review_state"] = updated["review_state"]
-            self._update_subtitle_writeback(episode, updated["cues"])
-            self._set_episode(job_id, episode, episode["status"], cues=updated["cues"], audit=updated["audit"])
+            blocked = self._update_subtitle_writeback(episode, updated["cues"])
+            status = "review" if blocked else episode["status"]
+            if (was_blocked and not blocked and not writeback["pending_changes"] and episode["result"].get("subtitle")
+                    and (job["kind"] == "subtitles" or episode["result"].get("endframe"))):
+                status = "completed"
+            self._set_episode(
+                job_id, episode, status, error=blocked,
+                cues=updated["cues"], audit=updated["audit"],
+            )
             self._settle(job_id)
             response = self.get_cues(job_id, ep_key)
             if "cue_index_map" in updated:
@@ -691,6 +726,8 @@ class KitService:
                 raise KitError(422, "INVALID_COMMIT_STAGE", "请选择写回字幕或尾帧。")
 
             def can_commit(ep: dict[str, Any]) -> bool:
+                if ep["plan"].get("subtitle_writeback", {}).get("blocked_error_cues"):
+                    return False
                 subtitles = job["kind"] != "endframe" and self._subtitle_status(ep)["can_commit_subtitle"]
                 tail = job["kind"] != "subtitles" and ep["status"] == "review" and not ep["result"].get("endframe") and (
                     ep["plan"].get("endframe") or (job["kind"] == "pipeline" and ep["result"].get("subtitle"))
@@ -739,6 +776,8 @@ class KitService:
         if kind != "endframe" and not (kind == "pipeline" and episode["result"].get("subtitle")):
             return False
         plan = episode["plan"]
+        if plan.get("subtitle_writeback", {}).get("blocked_error_cues"):
+            return False
         return bool(episode["status"] in {"failed", "cancelled"} or plan.get("endframe_failure")
                     or plan.get("endframe_source_changed")
                     or (episode.get("error") and not plan.get("endframe")
@@ -797,7 +836,8 @@ class KitService:
                         raise ResolveConnectionError("请打开发起任务时使用的 Resolve 工程后再继续。")
                     if task == "prepare":
                         self._prepare_episode(job, episode, cancel, llm)
-                        if job["commit_mode"] == "review":
+                        blocked = episode["plan"].get("subtitle_writeback", {}).get("blocked_error_cues")
+                        if job["commit_mode"] == "review" or blocked:
                             continue
                     self._checkpoint(cancel)
                     self._commit_episode(
@@ -876,17 +916,22 @@ class KitService:
         )
         self._checkpoint(cancel)
         cues, audit = prepared.pop("cues"), prepared.pop("audit")
+        chosen = getattr(lines, "resolved", None)
         prepared["script_review"] = {
-            "episode": number, "lines": len(lines),
+            "episode": number, "lines": len(chosen if chosen is not None else lines),
             "preserved": sum(cue.get("source") == "manual" for cue in cues),
             "corrected": sum(f.get("code") == "SCRIPT_ADOPTED" for f in audit.get("flagged", [])),
         }
+        if chosen is not None:
+            prepared["script_review"]["neighbor_lines"] = list(chosen.selection)
         for key in ("audio_path", "waveform_path", "cache_path"):
             if prepared.get(key):
                 prepared[key] = self._asset_ref(prepared[key])
         episode["plan"]["subtitle"] = prepared
-        self._update_subtitle_writeback(episode, cues)
-        self._set_episode(job_id, episode, "review", cues=cues, audit=audit, fps=prepared["timeline"]["fps"])
+        blocked = self._update_subtitle_writeback(episode, cues)
+        self._set_episode(
+            job_id, episode, "review", error=blocked, cues=cues, audit=audit, fps=prepared["timeline"]["fps"],
+        )
 
     def _make_endframe(self, job: dict[str, Any], episode: dict[str, Any], offset: int = 0, *, status: str) -> None:
         params, job_id = job["params"], job["job_id"]
@@ -993,9 +1038,14 @@ class KitService:
         if result.get("timeline_id"):
             skipped = set(result.get("skipped_cue_indices", []))
             writeback["published_rows"] = [list(self._cue_row(cue)) for index, cue in enumerate(cues) if index not in skipped]
-        self._update_subtitle_writeback(episode, cues)
+        incomplete = 0
+        if result.get("incomplete_subtitles"):
+            incomplete = sum(
+                cues[i].get("source") in _GENERATED_CUE_SOURCES for i in result.get("skipped_cue_indices", ())
+            ) or 1
+        blocked = self._update_subtitle_writeback(episode, cues, incomplete=incomplete)
         if not result.get("timeline_id"):
-            message = "这一集没有可写回的字幕，请在字幕审校中修正后再写回。"
+            message = blocked or "这一集没有可写回的字幕，请在字幕审校中修正后再写回。"
             if previous:
                 message += "上次写回的版本仍可使用。"
             self._set_episode(job_id, episode, "review", error=message, cues=cues)

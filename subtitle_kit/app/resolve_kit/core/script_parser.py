@@ -14,8 +14,9 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from difflib import SequenceMatcher
 from functools import cache
+from itertools import accumulate
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .linebreak_engine import _windows_icu, clean_subtitle_text, visual_char_len
 
@@ -43,9 +44,12 @@ _SCENE = re.compile(
     r"(?=$|[\s、.:日夜晨昏内外]|[\u3400-\u9fff].*[日夜晨昏]\s*/?\s*[内外]$)"
 )
 _ACTING_NOTE = r"\((?:[^()]|\([^()]*\))*\)"
-_ROLE = r"(?:O\.?S\.?|V\.?O\.?)"
+_ROLE = r"(?:(?:内心\s*)?O\.?\s*S\.?|V\.?\s*O\.?|内心独白|心声|旁白|画外音|独白)"
 _SPEAKER = re.compile(rf"^([\w·.-]{{1,18}}(?:\s+{_ROLE})?)(?:\s*{_ACTING_NOTE})*\s*:\s*(.*)$", re.I)
-_ROLE_TAG = re.compile(rf"(?:(?<![A-Za-z]){_ROLE}|旁白|画外音)$", re.I)
+_ROLE_TAG = re.compile(rf"(?<![A-Za-z]){_ROLE}$", re.I)
+_BRACKET_ROLE = re.compile(rf"[\[【]\s*({_ROLE})\s*[\]】]", re.I)
+_NOTE_ROLE = re.compile(rf"(?:^|[\s(,、;:])({_ROLE})(?=$|[\s),、;:])", re.I)
+_SPEAKER_PARTS = re.compile(rf"^((?:{_ACTING_NOTE}|[^:(])+):(.*)$")
 _SPEAKER_NOTE = re.compile(r"(?:语气|声音|神色|表情|神情).+$")
 _PARENTHETICAL = re.compile(_ACTING_NOTE)
 _LEADING_NOTE = re.compile(rf"^(?:{_ACTING_NOTE}\s*)+")
@@ -191,8 +195,43 @@ def _register_name(terms: Counter[str], value: str) -> None:
         terms[name] += 1
 
 
+def _speaker_label(value: str) -> str:
+    """Keep the delivery distinct from live speech, but out of names and captions."""
+    value = _SPEAKER_NOTE.sub("", value).strip()
+    role = _ROLE_TAG.search(value)
+    if not role:
+        return value
+    name = value[:role.start()].strip()
+    tag = re.sub(r"[\s.]", "", role[0]).upper()
+    if tag in ("内心OS", "内心独白", "心声"):
+        tag = "OS"
+    elif tag == "画外音":
+        tag = "VO"
+    return f"{name} {tag}".strip()
+
+
+def _speaker_match(line: str) -> re.Match[str] | None:
+    """Normalize only the label, never role-like words inside the dialogue."""
+    # An explicit bracketed narrator may introduce the words without a colon.
+    if role := _BRACKET_ROLE.match(line):
+        return _SPEAKER.match(role[1] + ":" + line[role.end():].lstrip(" :"))
+    if ":" not in line or not (parts := _SPEAKER_PARTS.match(line)):
+        return None
+    head, body = parts.groups()
+    head = _BRACKET_ROLE.sub(r" \1", head).strip()
+    # “姓名（轻声，OS）” and “姓名（轻声）内心OS” both retain their delivery.
+    if "(" in head:
+        tag = next((role[1] for note in _PARENTHETICAL.finditer(head)
+                    if (role := _NOTE_ROLE.search(note[0]))), "")
+        head = _PARENTHETICAL.sub(" ", head).strip()
+        if tag and not _ROLE_TAG.search(head):
+            head = f"{head} {tag}".strip()
+    return _SPEAKER.match(head + ":" + body)
+
+
 def _section_dialogue(
     rows: Sequence[tuple[str, bool]], names: Counter[str], quotes: Counter[str], latin: Counter[str],
+    speakers: list[str] | None = None,
 ) -> list[str]:
     located = []
     speaker_count = 0
@@ -201,7 +240,7 @@ def _section_dialogue(
         cast = _CAST.match(line)
         scene = _SCENE.match(line)
         direction = bool(scene or cast or _METADATA.match(line) or _DIRECTION.match(line))
-        speaker = None if direction else _SPEAKER.match(line)
+        speaker = None if direction else _speaker_match(line)
         has_cast |= cast is not None
         has_scene |= scene is not None
         has_direction |= direction
@@ -210,11 +249,13 @@ def _section_dialogue(
 
     structured = speaker_count >= 2 or (speaker_count == 1 and has_direction) or (has_cast and has_scene)
     spoken = []
+    label = ""
     mode = ""
     hanging = False
     for line, new_paragraph, cast, direction, speaker in located:
         if new_paragraph and not hanging:
             mode = ""
+            label = ""
         if direction:
             if cast:
                 for name in re.split(r"[,、/;\s]+", _PARENTHETICAL.sub("", cast[1])):
@@ -223,6 +264,7 @@ def _section_dialogue(
             continue
         if speaker:
             _register_name(names, speaker[1])
+            label = _speaker_label(speaker[1])
             line = _LEADING_NOTE.sub("", speaker[2]).strip()
             mode = "speech"
         elif mode == "direction" or (structured and mode != "speech"):
@@ -230,6 +272,8 @@ def _section_dialogue(
         dialogue = _INLINE_DIRECTION.split(line, maxsplit=1)[0].strip()
         if clean_subtitle_text(dialogue):
             spoken.append(dialogue)
+            if speakers is not None:
+                speakers.append(label)
             for quoted in _QUOTES.finditer(dialogue):
                 term = clean_subtitle_text(next(value for value in quoted.groups() if value is not None))
                 if 1 < len(term) <= 14 and visual_char_len(term) <= 9:
@@ -283,7 +327,11 @@ def parse_script_text(filename: str, raw_text: str, *, word_paragraphs: bool = F
     if not sections:
         sections[episode_number(Path(filename).stem) or "1"] = preface
         preface = []
-    episodes = {number: _section_dialogue(rows, names, quotes, latin) for number, rows in sections.items()}
+    speakers: dict[str, list[str]] = {number: [] for number in sections}
+    episodes = {
+        number: _section_dialogue(rows, names, quotes, latin, speakers[number])
+        for number, rows in sections.items()
+    }
     unassigned = _section_dialogue(preface, Counter(), Counter(), Counter())
     terms = [name for name, _ in names.most_common()]
     terms.extend(term for term, _ in quotes.most_common())
@@ -299,6 +347,7 @@ def parse_script_text(filename: str, raw_text: str, *, word_paragraphs: bool = F
         "filename": Path(filename).name,
         "raw_text": raw_text,
         "episodes": episodes,
+        "speakers": speakers,
         "episode_titles": titles,
         "hotwords": hotwords,
         "unassigned": unassigned,
@@ -471,6 +520,81 @@ def _review_clause(
     return phrase_start, phrase_end
 
 
+class _AnchoredGap(NamedTuple):
+    clause: tuple[int, int]
+    script_edge: int
+    spoken_edge: int | None
+    whole_line: bool
+
+
+def _anchored_gaps(
+    lines: Iterable[str], text: str, script: str, ends: Sequence[int], ops: Sequence[tuple],
+) -> dict[int, _AnchoredGap]:
+    """Locate cuts near a script-only gap. No text or token time is synthesized."""
+    roles = getattr(lines, "speakers", ())
+    if not any(roles) or not any(op[0] == "insert" for op in ops):
+        return {}
+    rows = [0, *accumulate(len(clean_subtitle_text(line)) for line in lines)]
+    if (len(rows) != len(roles) + 1 or rows[-1] != len(script)
+            or any(end <= start for start, end in zip(rows, rows[1:]))):
+        return {}
+    before, after = getattr(lines, "selection", (0, 0))
+    joins = {before, len(roles) - after}
+    gaps = {}
+
+    def distinct(anchor: str) -> bool:
+        return len(set(anchor)) >= 3 and all(
+            s.find(anchor) == s.rfind(anchor) >= 0 for s in (text, script)
+        )
+
+    for i, (tag, a, _, c, d) in enumerate(ops):
+        if tag != "insert" or not c or d >= len(script):
+            continue
+        left, right = _adjacent_matches(ops, i)
+        row = bisect_right(rows, c) - 1
+        if d - c == 1:
+            # One missing character, *inside* one clause, one syllable from
+            # a known speaker change. Prove the two utterances independently.
+            p = bisect_right(ends, c)
+            start, end = ends[p - 1] if p else 0, ends[p]
+            if not start < c < d < end or script[c] in (script[c - 1], script[d]):
+                continue
+            if d + 1 == rows[row + 1] and row + 1 < len(roles):
+                change = row + 1
+                other_end = ends[p + 1]
+                l, r = min(8, c - start, left), min(8, other_end - end, right - 1)
+                if l < 3 or r < 4:
+                    continue
+                first, second, edge = script[c-l:c], script[end:end+r], a + 1
+            elif c - 1 == rows[row] and row:
+                change = row
+                other_start = ends[p - 2] if p > 1 else 0
+                l, r = min(8, start - other_start, left - 1), min(8, end - d, right)
+                if l < 4 or r < 3:
+                    continue
+                first, second, edge = script[start-l:start], script[d:d+r], a - 1
+            else:
+                continue
+            if (change in joins or not roles[change - 1] or not roles[change]
+                    or roles[change - 1] == roles[change] or text[edge - 1] == text[edge]):
+                continue
+            if l + r >= 8 and distinct(first) and distinct(second):
+                gaps[i] = _AnchoredGap((start, end), rows[change], edge, False)
+        elif (4 <= d - c <= 24 and 0 < row < len(roles) - 1
+              and rows[row] == c and rows[row + 1] == d):
+            # A single absent line sandwiched between two confirmed lines can
+            # be reviewed. Ignore episode joins, excerpts and absent scenes.
+            prev, missing, following = roles[row - 1:row + 2]
+            if (row in joins or row + 1 in joins or not prev or not following
+                    or missing not in (prev, following) or script[c:d] in text
+                    or script.find(script[c:d]) != script.rfind(script[c:d])):
+                continue
+            l, r = min(10, c - rows[row - 1], left), min(10, rows[row + 2] - d, right)
+            if min(l, r) >= 6 and l + r >= 14 and distinct(script[c-l:c]) and distinct(script[d:d+r]):
+                gaps[i] = _AnchoredGap((c, d), c, a if prev != following else None, True)
+    return gaps
+
+
 def _cue_script_spans(cue_ends: Sequence[int], opcodes: Sequence[tuple]) -> list[tuple[int, int]]:
     """Project cue edges using the aligned *spoken* characters on each side of a cut."""
     spoken = [op for op in opcodes if op[1] < op[2]]
@@ -497,8 +621,7 @@ def _cue_differences(
     tag, a, b, c, d = opcode
     boundary = tag == "insert" and a in cue_ends
     if boundary:
-        # _review_clause already required exact evidence on both sides within
-        # this one clause. Report the missing words once, at the preceding cue.
+        # The caller verified both flanks. Report the gap once, at the preceding cue.
         first = last = bisect_left(cue_ends, a)
     else:
         first = bisect_right(cue_ends, a)
@@ -545,6 +668,7 @@ def _compare_dialogue(
     )
     opcodes = matcher.get_opcodes()
     cue_spans = _cue_script_spans(cue_ends, opcodes) if cue_ends else []
+    gaps = _anchored_gaps(script_lines, original, script, phrase_ends, opcodes) if cue_ends else {}
     terms = {clean_subtitle_text(term) for term in hotwords}
     inferred_terms = _inferred_hotwords(terms) - terms
     script_ranges = _hotword_ranges(script, terms)
@@ -593,6 +717,11 @@ def _compare_dialogue(
         }
         if correct:
             differences.append(difference)
+        elif index in gaps:
+            gap = gaps[index]
+            if gap.whole_line:
+                difference.update(missing_line=True, reason="剧本有一整行未在相邻字幕中找到，请试听核对")
+            differences.extend(_cue_differences(difference, opcodes[index], gap.clause, script, cue_ends, cue_spans))
         elif (clause := _review_clause(phrase_ends, opcodes, index)) is not None:
             differences.extend(_cue_differences(difference, opcodes[index], clause, script, cue_ends, cue_spans))
     return {"text": "".join(output), "differences": differences}

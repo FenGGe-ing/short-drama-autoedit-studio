@@ -27,12 +27,12 @@ _MIXED_TITLE = re.compile(r"[A-Z0-9]{2,}(?:主管|经理|总监|导演|老师|�
 _LATIN_POSSESSIVE = re.compile(r"[我你他她它](?:们)?家?的(?=[A-Za-z0-9])")
 _DEMONSTRATIVE = re.compile(r"[这那哪][个间栋辆件所只家]")
 _CLAUSE_END_NOUN = re.compile(_DEMONSTRATIVE.pattern + r"([\u3400-\u9fff]{2,4}?)[了嘛吧呢啊呀吗]?$")
-_PARTICLES = frozenset("的地得把被向给跟和与在将从对让比")
+_PARTICLES = frozenset("的地得把被向给跟和与在将从对让比替")
 _SUFFIXES = (
     "一个", "那个", "这个", "有个", "这种", "那种", "某个",
     "可是", "但是", "不过", "因为", "所以", "如果", "虽然", "既然", "而且",
 )
-_ORPHANS = frozenset("的地得了吗吧呢啊呀着过")
+_ORPHANS = frozenset("的地得了吗吧呢啊呀着过啦呗嘛喽哇哩")
 _SENTENCE_MARKS = frozenset("。！？；，、.!?;,")
 _SENTENCE_ENDS = frozenset("。！？!?")
 _CLAUSE_MARKS = frozenset("，,；;")
@@ -47,6 +47,9 @@ _UNIT = re.compile(
 )
 _ASPECT = {"了", "着", "过"}
 _COMPLEMENTS = set("好完到住见懂清开上下来去回出进起掉")
+_DIRECTIONAL = re.compile(r"[上下进出回过起][来去]")
+_FINAL_PARTICLE = frozenset("了吗吧呢啊呀啦呗嘛喽哇哩")
+_CALLS = frozenset("啊呀哎哟喂唉哇哦嗯哼诶")
 _DEGREE = {"很", "更", "最", "颇", "太", "极", "非常", "相当", "十分", "特别"}
 _MODALS = {"能", "能否", "能够", "会", "得", "要", "应", "应该", "该", "可以", "必须", "愿", "愿意", "敢", "想", "请"}
 _NOMINAL = {"noun", "person", "dual", "adjective", "place", "english", "idiom"}
@@ -265,7 +268,7 @@ def _word_kind(text: str, tag: str) -> str:
         return "relative"
     if text in _ASPECT:
         return "aspect"
-    if len(text) == 2 and text[0] in "上下进出回过起" and text[1] in "来去":
+    if _DIRECTIONAL.fullmatch(text):
         return "verb"
     if text in _MODALS:
         return "auxiliary"
@@ -329,6 +332,13 @@ def _phrase_end(words: list[_Word], index: int, max_width: int, clause_starts: s
                 break
             if index not in clause_starts and word.kind in {"pronoun", "demonstrative", "time"} and end > index + 1:
                 break
+            # Stop before a new transitive action. Otherwise a location
+            # plus the next verb can be rewarded without its object.
+            if (
+                word.kind == "verb" and words[end - 1].kind in _NOMINAL
+                and end + 1 < len(words) and words[end + 1].kind in {"pronoun", "classifier"}
+            ):
+                break
             if word.kind in {"adverb", "number"} and words[end - 1].kind in _NOMINAL and end > index + 1:
                 break
             if word.kind == "aspect" and words[end - 1].kind in _PREDICATIVE:
@@ -358,6 +368,29 @@ def _clause_phrases(
         complement = right.text in _COMPLEMENTS and left.kind in _PREDICATIVE
         abbreviation = left.kind == "english" and left.text.isupper() and right.kind in _NOMINAL | {"verb", "unknown"}
         recipient = left.kind in _PREDICATIVE and left.text.endswith("给") and right.kind in _NOMINAL | {"pronoun"}
+        next_kind = words[index + 1].kind if index + 1 < len(words) else ""
+        if left.text in {"不", "没", "别", "可"} or right.kind == "classifier" and right.text == "个":
+            joins[right.start] = 5.0
+            continue
+        if right.kind == "conjunction" or (
+            right.text in {"都", "就", "也", "还"} and left.kind in _NOMINAL and next_kind
+        ):
+            joins[right.start] = -2.0
+            continue
+        if left.kind == "verb" and _DIRECTIONAL.fullmatch(right.text):
+            joins[right.start] = 4.0
+            continue
+        # A short transitive verb after a subject or classifier usually
+        # belongs with the object. Do not reward the noun phrase alone.
+        if (
+            left.kind == "verb" and (len(left.text) == 1 or left.text.endswith("着") and next_kind == "adverb")
+            and previous in _NOMINAL | {"classifier", "pronoun"} and (
+                right.kind in {"noun", "classifier", "place", "person"}
+                or right.kind == "pronoun" and next_kind in _NOMINAL
+            )
+        ):
+            joins[right.start] = 7.0
+            continue
         if classifier or complement or abbreviation or recipient or right.kind in {"relative", "aspect"} or left.kind == "relative":
             joins[right.start] = 1.45
             continue
@@ -473,29 +506,41 @@ def _clause_words(
 
 def _lexical_phrases(
     text: str, pauses: set[int], phrase_stops: set[int], protected: set[int], max_width: int,
-) -> tuple[set[int], dict[int, tuple[int, float]], dict[int, float], set[int]]:
+) -> tuple[set[int], dict[int, tuple[int, float]], dict[int, float], set[int], set[int]]:
     interiors = set()
     phrases = {}
     joins = {}
-    particles = set()
+    orphan_starts = set()
+    dangling_ends = set()
     first = 0
     # ASR punctuation and short timing gaps can occur inside a single word.
     # Tokenize across those hints, then use them at actual word boundaries.
     for last in sorted({len(text), *(i for i in pauses if 0 < i < len(text))}):
         words, positions = _clause_words(text, first, last, protected, max_width)
         interiors.update(positions)
-        particles.update(
-            word.start for word in words if len(word.text) == 1 and word.text in _PARTICLES | _ORPHANS
-            and word.start not in positions and word.end not in positions
-        )
         group = 0
         for index, word in enumerate(words):
             if index and word.start in phrase_stops and word.start not in protected and word.start not in positions:
                 _clause_phrases(words[group:index], max_width, phrases, joins)
                 group = index
         _clause_phrases(words[group:], max_width, phrases, joins)
+        for index, word in enumerate(words):
+            if len(word.text) != 1 or word.start in positions or word.end in positions:
+                continue
+            if word.text in _ORPHANS:
+                orphan_starts.add(word.start)
+            if word.text in _PARTICLES or word.kind == "classifier" and word.text == "个":
+                # A nominalized 的 followed by a new adverbial predicate,
+                # or a time expression followed by a verb, can close a cue.
+                if word.text == "的" and index and index + 1 < len(words) and (
+                    words[index + 1].kind == "adverb" and words[index + 1].text not in _DEGREE
+                    or words[index - 1].kind == "time" and words[index + 1].kind in _PREDICATIVE
+                ):
+                    joins[word.end] = -5.0
+                else:
+                    dangling_ends.add(word.end)
         first = last
-    return interiors, phrases, joins, particles
+    return interiors, phrases, joins, orphan_starts, dangling_ends
 
 
 def is_inside_word(text: str, offset: int, hotwords: Iterable[str], max_width: int) -> bool:
@@ -579,10 +624,29 @@ def _boundary_gaps(
     gaps = [math.inf] * (len(chars) + 1)
     pauses = set()
     for index in range(1, len(chars)):
-        gap = max(0.0, chars[index].start - chars[index - 1].end)
+        left, right = chars[index - 1], chars[index]
+        gap = max(0.0, right.start - left.end)
         prev_island, next_island = assignments[index - 1 : index + 1]
-        if 0 <= prev_island < next_island:
-            gap = max(gap, islands[next_island][0] - islands[prev_island][1])
+        if 0 <= prev_island <= next_island:
+            # A zero-length aligned syllable can leave a large apparent
+            # hole over continuous speech. Check the longest actual silence,
+            # including any intermediate voiced islands, before forcing a cut.
+            silence = max(
+                (islands[i][0] - islands[i - 1][1] for i in range(prev_island + 1, next_island + 1)
+                 if islands[i][0] <= right.start + 0.08 and islands[i - 1][1] >= left.end - 0.08),
+                default=0.0,
+            )
+            collapsed = left.end <= left.start or right.end <= right.start
+            if not collapsed and prev_island == next_island and gap >= gap_snap_sec:
+                # A run of points can also shift the two neighboring
+                # timed syllables to opposite ends of a single island.
+                collapsed = any(
+                    chars[i].end <= chars[i].start for i in (index - 2, index + 1) if 0 <= i < len(chars)
+                )
+            if gap >= gap_snap_sec - 1e-9 and collapsed:
+                gap = silence
+            else:
+                gap = max(gap, silence)
         mark, marked_frames = markers.get(index, ("", 0))
         gap = max(gap, marked_frames / fps)
         gaps[index] = gap * fps
@@ -598,8 +662,10 @@ def _distinct_word_times(chars: list[_Character], index: int) -> bool:
 
 def _optimal_ranges(
     text: str, gaps: list[float], pauses: set[int], protected: set[int], punctuation: set[int],
-    preferred: set[int], sentence_breaks: dict[int, int], start_frames: list[float], max_visual_chars: int, min_frames: int,
-    phrases: Mapping[int, tuple[int, float]], joins: Mapping[int, float], particles: set[int],
+    preferred: set[int], sentence_breaks: dict[int, int], sentence_ends: set[int], sustained_calls: set[int],
+    start_frames: list[float], max_visual_chars: int, min_frames: int,
+    phrases: Mapping[int, tuple[int, float]], joins: Mapping[int, float],
+    orphan_starts: set[int], dangling_ends: set[int],
 ) -> list[tuple[int, int]]:
     size = len(text)
     widths = [0]
@@ -629,19 +695,29 @@ def _optimal_ranges(
                 following = whole
             value = value + 18 + (max_visual_chars - width) * 0.1
             value += max(0, min_frames - available) * 1.6
-            if available >= min_frames and (width > 2 or min(gaps[start], gaps[end]) >= 5):
+            # The frame fitter can start a cue up to five frames earlier
+            # in the preceding silence. Do not disqualify a sentence break
+            # for this small shortfall before the fitted comparison.
+            readable = available + (min(5, gaps[start]) if start and width > 2 and start not in sustained_calls else 0.0)
+            short = width <= 2 and min(gaps[start], gaps[end]) < 5 and end not in sustained_calls
+            if readable >= min_frames and not short:
                 value -= sentence_breaks.get(start, 0) + sentence_breaks.get(end, 0)
-            if width <= 2 and min(gaps[start], gaps[end]) < 5:
+            if short:
                 value += 30
             if end < size and end not in pauses:
-                # One frame of reading time outweighs any individual soft word join.
                 value += joins.get(end, 0.0)
                 penalty = 28 if gaps[end] < 5 else 14
-                dangling = end - 1 in particles and text[end - 1] in _PARTICLES
-                if dangling or text[start:end].endswith(_SUFFIXES):
-                    value += penalty
-                if end in particles:
-                    value += penalty
+                if end not in sentence_ends:
+                    if end in dangling_ends or text[start:end].endswith(_SUFFIXES):
+                        value += penalty
+                    if end in orphan_starts:
+                        value += penalty
+                    # Don't shave a leading pronoun or a trailing particle off
+                    # a verified sentence just to fill the neighboring cue.
+                    if end - 1 in sentence_ends or end + 1 in sentence_ends:
+                        value += 18
+                    elif end - 2 in sentence_ends or end + 2 in sentence_ends:
+                        value += 8
                 if gaps[end] < 4 and _DEMONSTRATIVE.match(text, end):
                     value += 8
                 if 4 <= gaps[end] <= 12:
@@ -650,7 +726,7 @@ def _optimal_ranges(
                     value -= 3
                 if end in preferred:
                     value -= 5
-            if best[start] is None or value <= best[start].cost:
+            if best[start] is None or value <= best[start].cost + 1e-9:
                 best[start] = _BreakPlan(value, end, following)
             if start in phrases and end >= phrases[start][0] and available >= min_frames:
                 previous = whole_phrases.get(start)
@@ -689,7 +765,8 @@ def _fit_frames(
         speech_ends.append(math.ceil(end_sec * fps - 1e-9))
 
     limit = math.ceil(chars[-1].end * fps) + min_frames if timeline_frames is None else timeline_frames
-    if len(ranges) > limit or speech_starts[-1] >= limit:
+    tail_at_limit = abs(chars[-1].end * fps - limit) < 1e-8 and chars[-1].start == chars[-1].end
+    if len(ranges) > limit or (speech_starts[-1] >= limit and not tail_at_limit):
         raise ValueError("字幕字级时间戳超出可用时间线范围，无法安排字幕。")
     starts = speech_starts.copy()
     for index in range(len(starts) - 1, -1, -1):
@@ -702,7 +779,10 @@ def _fit_frames(
         upper = starts[index + 1] if index + 1 < len(starts) else limit
         floor = max(starts[index - 1] + 1, speech_ends[index - 1]) if index else 0
         shortage = max(0, min_frames - (upper - starts[index]))
-        starts[index] -= min(shortage, max(0, starts[index] - floor), 5)
+        # A final point timestamp exactly on the exclusive timeline edge
+        # has no following display room. Use available preceding silence.
+        allowance = min_frames if tail_at_limit and index + 1 == len(starts) else 5
+        starts[index] -= min(shortage, max(0, starts[index] - floor), allowance)
 
     cues = []
     for index, (start, end) in enumerate(ranges):
@@ -727,18 +807,49 @@ def _reading_groups(ranges, cues, common_ends, min_frames):
             shortage = 0
 
 
+def _share_reading_time(cues, stops: set[int], min_frames: int) -> None:
+    """Resolve a residual 1–3 frame shortage only inside continuous speech."""
+    end = 0
+    for i, row in enumerate(cues):
+        start = end
+        end += len(row["text"])
+        missing = min_frames - (row["end_frame"] - row["start_frame"])
+        if not 0 < missing <= 3:
+            continue
+        before = cues[i - 1] if i and start not in stops else None
+        after = cues[i + 1] if i + 1 < len(cues) and end not in stops else None
+        # Earlier fitting already used any available leading silence. Prefer
+        # delaying the next onset to moving this cue even farther forward.
+        right = left = 0
+        if after and after["start_frame"] == row["end_frame"]:
+            right = min(missing, max(0, after["end_frame"] - after["start_frame"] - min_frames))
+        if before and before["end_frame"] == row["start_frame"]:
+            left = min(missing - right, max(0, before["end_frame"] - before["start_frame"] - min_frames))
+        if right + left != missing:
+            continue
+        if right:
+            row["end_frame"] += right
+            after["start_frame"] += right
+        if left:
+            row["start_frame"] -= left
+            before["end_frame"] -= left
+
+
 def segment_timed_tokens(
     tokens: Iterable[Mapping[str, Any]], fps: float, *, hotwords: Iterable[str] = (),
     name_aliases: Iterable[str] = (),
     speech_islands: Iterable[Sequence[float] | Mapping[str, float]] = (), timeline_frames: int | None = None,
     max_visual_chars: int = 9, min_frames: int = 13, gap_snap_sec: float = 0.5,
     preferred_breaks: Iterable[int] = (), sentence_breaks: Mapping[int, int] | None = None,
-    script_breaks: Iterable[int] = (),
+    script_breaks: Iterable[int] = (), speaker_breaks: Iterable[int] = (), sentence_ends: Iterable[int] = (),
 ) -> list[dict[str, Any]]:
     """Break aligned text into relative, end-exclusive subtitle frame ranges.
 
     script_breaks are verified dialogue boundaries in cleaned character offsets.
     They disambiguate words at a change of line, without forcing a new cue.
+    speaker_breaks are verified speaker changes and always split the cue.
+    sentence_ends are reliable sentence endings, allowing very short replies
+    by the same speaker to share a cue. All offsets count cleaned characters.
     """
     if not math.isfinite(fps) or fps <= 0 or max_visual_chars < 1 or min_frames < 1 or not math.isfinite(gap_snap_sec) or gap_snap_sec <= 0:
         raise ValueError("字幕帧率、字数上限、最短帧数及气口秒数必须为正数。")
@@ -750,6 +861,11 @@ def segment_timed_tokens(
     islands = _sorted_islands(speech_islands)
     assignments = _island_assignments(chars, islands)
     gaps, pauses = _boundary_gaps(chars, islands, assignments, fps, markers, gap_snap_sec)
+    speakers = {i for i in speaker_breaks if type(i) is int and 0 < i < len(chars)}
+    pauses.update(speakers)
+    protected.difference_update(speakers)
+    endings = {i for i in sentence_ends if type(i) is int and 0 < i < len(chars) and i not in protected}
+    endings.difference_update(pauses)
     confirmed_breaks = {
         index: 12 if minimum_gap == 2 else 8
         for index, minimum_gap in (sentence_breaks or {}).items()
@@ -758,27 +874,54 @@ def segment_timed_tokens(
     }
     dialogue = {i for i in script_breaks if 0 < i < len(chars) and i not in protected}
     for i in dialogue:
-        if _distinct_word_times(chars, i):
+        matched_mark = (sentence_breaks or {}).get(i)
+        if _distinct_word_times(chars, i) or (matched_mark and gaps[i] >= matched_mark - 1e-9):
             confirmed_breaks[i] = 12
+    for i in endings:
+        confirmed_breaks[i] = 15
     # A small hole in the alignment can exceed the snap threshold even
     # though the waveform is voiced throughout. Keep the pause between
     # words, but let the lexicon veto a cut inside a word in that case.
     lexical_pauses = {
         i for i in pauses
-        if i in markers or gaps[i] >= 2 * gap_snap_sec * fps - 1e-9
+        if i in speakers or i in markers or gaps[i] >= 2 * gap_snap_sec * fps - 1e-9
         or assignments[i] < 0 or assignments[i] != assignments[i - 1]
     }
     phrase_stops = pauses | confirmed_breaks.keys() | punctuation | {
         index for index in range(1, len(chars)) if gaps[index] >= 0.28 * fps - 1e-9
     }
-    interiors, phrases, joins, particles = _lexical_phrases(
-        text, lexical_pauses | dialogue, phrase_stops, protected, max_visual_chars,
+    interiors, phrases, joins, orphan_starts, dangling_ends = _lexical_phrases(
+        text, lexical_pauses | dialogue | endings, phrase_stops, protected, max_visual_chars,
     )
     phrases = {index: value for index, value in phrases.items() if _distinct_word_times(chars, index)}
     protected.update(interiors)
     _protect_grammatical_terms(
-        text, protected, pauses | confirmed_breaks.keys(), max_visual_chars, name_aliases, lexical_pauses,
+        text, protected, pauses | confirmed_breaks.keys(), max_visual_chars, name_aliases, lexical_pauses | endings,
     )
+    # Require corroboration for raw punctuation. Only score these once
+    # complete words and names are protected. A collapsed first/last
+    # syllable by itself must not erase an otherwise clear sentence edge.
+    for i, minimum_gap in (sentence_breaks or {}).items():
+        if minimum_gap != 2 or not 0 < i < len(chars) or i in protected or i in pauses:
+            continue
+        if (
+            i in dialogue or chars[i].start - chars[i - 1].end >= gap_snap_sec
+            or text[i - 1] in _FINAL_PARTICLE and text[i] in "你我他她它您咱谁这那"
+        ):
+            endings.add(i)
+            confirmed_breaks[i] = 15
+    # A fully voiced call followed by punctuation and a separate onset
+    # deserves a cue of its own. A rapid interjection still flows into the
+    # sentence, and the following address should not become a flash cue.
+    sustained_calls = {
+        i for i in confirmed_breaks
+        if i not in protected and i not in pauses and (i == 1 or i - 1 in pauses)
+        and text[i - 1] in _CALLS and gaps[i] >= 0.12 * fps - 1e-9
+        and (chars[i - 1].end - chars[i - 1].start) * fps >= min_frames - 1e-9
+    }
+    for i in sustained_calls:
+        confirmed_breaks[i] = 17
+    endings.update(sustained_calls)
     supported_breaks = {
         index: bonus for index, bonus in confirmed_breaks.items() if index not in protected and index not in pauses
     }
@@ -792,14 +935,21 @@ def segment_timed_tokens(
 
     def optimize(phrase_scores, join_scores):
         return _optimal_ranges(
-            text, gaps, pauses, protected, punctuation, preferred, supported_breaks,
-            start_frames, max_visual_chars, min_frames, phrase_scores, join_scores, particles,
+            text, gaps, pauses, protected, punctuation, preferred, supported_breaks, endings, sustained_calls,
+            start_frames, max_visual_chars, min_frames, phrase_scores, join_scores, orphan_starts, dangling_ends,
         )
 
     def fit(ranges):
         return _fit_frames(chars, ranges, islands, assignments, pauses | sentence_pauses, fps,
                            timeline_frames, min_frames, gap_snap_sec)
 
+    cues = _best_reading(optimize, fit, phrases, joins, min_frames)
+    _share_reading_time(cues, pauses | sentence_pauses | endings, min_frames)
+    return cues
+
+
+def _best_reading(optimize, fit, phrases, joins, min_frames):
+    """Try natural phrase boundaries, then reflow any rushed groups."""
     ranges = optimize(phrases, joins)
     try:
         cues = fit(ranges)

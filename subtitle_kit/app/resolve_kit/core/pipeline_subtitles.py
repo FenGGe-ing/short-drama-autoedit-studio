@@ -47,7 +47,8 @@ from .linebreak_engine import (
 )
 from .model_pool import ModelPool
 from .resolve_bridge import ResolveBridge, ResolveConnectionError
-from .script_parser import correct_episode_text, episode_hotwords, organization_references, script_diff, workspace_dialogue
+from .script_parser import correct_episode_text, episode_hotwords, organization_references, script_diff
+from .reference_context import resolve_reference
 
 SAMPLE_RATE = 16000
 STEP_MS = 10
@@ -190,6 +191,24 @@ def _dialogue_clips(tracks: Sequence[dict], timeline: dict) -> tuple[list[dict],
             if not clips[-1]["file_path"] or not Path(clips[-1]["file_path"]).is_file():
                 warnings.append(f"{label}「{name}」的源音频文件不可用。")
     return clips, warnings
+
+
+def _linked_sync_windows(source: dict, timeline: dict, primary: list[dict]) -> list[dict]:
+    if timeline.get("audio_track_indices") != [1]:
+        return []
+    extra = [track for track in source.get("audio_tracks", ()) if track.get("index") == 2
+             and track.get("enabled", True) and not track.get("muted")
+             and not _BACKGROUND_TRACK.search(str(track.get("name") or "")) and track.get("clips")]
+    if not extra:
+        return []
+    from .supplement_windows import linked_windows
+    secondary, _ = _dialogue_clips(extra, timeline)
+    return linked_windows(source, timeline, primary, secondary)
+
+
+def _sync_digest(windows: list[dict]) -> str:
+    return _source_digest({"intervals": [[w["start"], w["end"], w["holes"]] for w in windows]},
+                          [clip for window in windows for clip in window["clips"]])
 
 
 def _source_digest(timeline: dict, clips: list[dict]) -> str:
@@ -553,7 +572,9 @@ def refresh_script_references(
         index = difference["cue_idx"]
         start, end, text = _cue_values(cues[index])
         reference = difference["script_reference"]
-        if difference.get("between_cues"):
+        if difference.get("missing_line") and not difference.get("between_cues"):
+            detail = f"剧本在本条中间另有「{difference['script_text']}」，未自动补入，请回听确认。"
+        elif difference.get("between_cues"):
             detail = f"本条与下一条之间，剧本有「{difference['script_text']}」，请试听核对。"
         elif difference.get("across_cues"):
             detail = f"相邻字幕里的「{difference['asr_text']}」与剧本的「{difference['script_text']}」不同，请试听核对。"
@@ -581,6 +602,32 @@ def refresh_script_references(
         "warn_count": sum(flag["level"] == "WARN" for flag in issues),
         "ok_cues": sum(not cue["flags"] for cue in cues),
     }
+
+
+def _check_turn_warnings(issues: list[dict], cues: list[dict], timeline: dict) -> list[dict]:
+    """Do not propose joining two known speakers. Never hide timing or structural errors."""
+    turns = timeline.get("speaker_offsets")
+    if not turns or any(c.get("source") not in _GENERATED_CUE_SOURCES for c in cues):
+        return issues
+    displayed = "".join(row["text"] for row in cues)
+    if hashlib.sha256(displayed.encode("utf-8")).hexdigest() != timeline.get("speaker_text_hash"):
+        return issues
+    boundaries = set()
+    pos = 0
+    for i, (prev, nxt) in enumerate(zip(cues, cues[1:])):
+        pos += len(prev["text"])
+        if pos in turns and 0 <= nxt["start_frame"] - prev["end_frame"] <= 5:
+            boundaries.add(i)
+    kept = []
+    for flag in issues:
+        if flag.get("level") == "WARN" and flag.get("code") == "WARN_BAD_BREAK":
+            detail, index = flag.get("detail", ""), flag.get("cue_idx", -1)
+            if index in boundaries and detail.startswith(("Mergeable with next cue", "Dangling particle at end")):
+                continue
+            if index - 1 in boundaries and detail.startswith("Orphan particle at start"):
+                continue
+        kept.append(flag)
+    return kept
 
 
 def _audit(
@@ -618,7 +665,7 @@ def _audit(
     if boundary_changes:
         report["timing_repairs"] = boundary_changes + report.get("timing_repairs", [])
     issues = [
-        *report["flagged"],
+        *_check_turn_warnings(report["flagged"], cues, timeline),
         *_internal_pause_warnings(cues, wave_data, timeline["fps"], defaults.gap_snap_sec),
     ]
     for index, cue in enumerate(cues):
@@ -941,6 +988,10 @@ def _fill_uncovered(
     *,
     script_breaks: Sequence[int] = (),
     original_reading: str = "",
+    speaker_breaks: Sequence[int] = (),
+    sentence_ends: Sequence[int] = (),
+    substitutions: Sequence[dict] = (),
+    timing_notes: Sequence[dict] = (),
 ) -> list[dict]:
     fps = timeline["fps"]
     results = []
@@ -952,13 +1003,20 @@ def _fill_uncovered(
     name_aliases = organization_references("".join(token["text"] for token in tokens), hotwords)
     for first, last in free:
         start_sec, end_sec = first / fps, last / fps
-        local_indices = [index for index, midpoint in zip(indices, midpoints) if start_sec <= midpoint < end_sec]
+        # A recognizer can pin the final syllable to the exact end of the media.
+        # The right edge of an internal gap still belongs to the manual caption.
+        local_indices = [
+            index for index, midpoint in zip(indices, midpoints)
+            if start_sec <= midpoint < end_sec
+            or (last == timeline.get("duration") and abs(midpoint - end_sec) < 1e-7
+                and abs(tokens[index]["start_sec"] - end_sec) < 1e-7)
+        ]
         if not local_indices:
             continue
         local_tokens = [
             {
                 "text": tokens[index]["text"],
-                "start_sec": max(start_sec, tokens[index]["start_sec"]) - start_sec,
+                "start_sec": min(end_sec, max(start_sec, tokens[index]["start_sec"])) - start_sec,
                 "end_sec": min(end_sec, tokens[index]["end_sec"]) - start_sec,
             }
             for index in local_indices
@@ -977,11 +1035,15 @@ def _fill_uncovered(
             gap_snap_sec=defaults.gap_snap_sec,
             preferred_breaks=[offset - first_char for offset in preferred_breaks if first_char < offset < end_char],
             script_breaks=[offset - first_char for offset in script_breaks if first_char < offset < end_char],
+            speaker_breaks=[offset - first_char for offset in speaker_breaks if first_char < offset < end_char],
+            sentence_ends=[offset - first_char for offset in sentence_ends if first_char < offset < end_char],
             sentence_breaks={
                 offset - first_char: gap for offset, gap in (sentence_breaks or {}).items()
                 if first_char < offset < end_char
             },
         )
+        if "".join(row["text"] for row in cues) != "".join(item["text"] for item in local_tokens):
+            raise ValueError("断句前后文字不一致，已阻止写入。请保留任务记录并重新核对。")
         offset = first_char
         for cue in cues:
             row = {
@@ -992,12 +1054,22 @@ def _fill_uncovered(
                 "confidence": None,
             }
             end = offset + len(cue["text"])
-            heard = original_reading[offset:end]
+            if substitutions:
+                from .phrase_display import original_slice
+                heard = original_slice(original_reading, offset, end, substitutions)
+            else:
+                heard = original_reading[offset:end]
             if heard and heard != cue["text"]:
                 row["_script_issues"] = [_cue_issue(
                     "SCRIPT_ADOPTED", f"原识别「{heard}」，已按剧本写为「{cue['text']}」。请回听。",
                     asr_text=heard, script_text=cue["text"],
                 )]
+            for note in timing_notes:
+                if offset < note["end"] and end > note["start"]:
+                    row.setdefault("_script_issues", []).append(_cue_issue(
+                        "WARN_TIMING_UNCERTAIN", note["detail"],
+                    ))
+                    break
             offset = end
             results.append(row)
     return results
@@ -1397,6 +1469,43 @@ class SubtitlePipeline:
         wave_data = _extract_waveform(model_audio, covered, timeline["fps"])
         free = _free_ranges(manual, timeline["duration"])
         language = str(options.get("language") or "Chinese")
+        sync_digest = None
+        windows = []
+        if (self.use_workspace_script and script_lines and free and not options.get("use_llm")
+                and all(options.get(k) is None for k in ("audio_tracks", "dialogue_tracks", "track_ids"))):
+            windows = _linked_sync_windows(source, timeline, clips)
+
+        def read_gaps(primary):
+            nonlocal sync_digest
+            from .supplement_audio import insert_verified, read_windows
+            fps = timeline["fps"]
+
+            def decode(window):
+                return asr.stitch_timeline_pcm(
+                    _ffmpeg_path(self.cfg), {"fps": fps, "clips": window["clips"]},
+                    window["start"], window["end"],
+                )
+
+            notify("transcribing", "正在核对主对白轨空档内的关联同期声。")
+            before = _sync_digest(windows)
+            extra, failed = read_windows(
+                windows, primary, script_lines, free, fps, language, self.model_pool, decode, _recognized_tokens,
+                separate=model_audio is not audio,
+            )
+            if failed:
+                warnings.append("有同期声片段无法复核，已保留主对白轨识别结果，请检查空档。")
+            if not extra:
+                return primary
+            sync_digest = before
+            augmented = insert_verified(primary, extra, audio, model_audio, fps, used)
+            merged = _covering_ranges(used, timeline["duration"])
+            wave_data.update(_extract_waveform(model_audio, merged, fps))
+            timeline["verified_sync_dialogue"] = [
+                {key: item[key] for key in ("start", "end", "text", "onset", "stop")} for item in extra
+            ]
+            notify("transcribing", f"已从 A2 关联同期声找回 {len(extra)} 段有原声和剧本依据的对白。")
+            return augmented
+
         extra_asr_warning = None
         if free and used and max(wave_data["full_db"], default=-90.0) > -65.0:
             llm = options.get("llm") or self.cfg.llm
@@ -1406,8 +1515,16 @@ class SubtitlePipeline:
             generated, extra_asr_warning = self._transcribe_cues(
                 model_audio, timeline, wave_data, free, defaults,
                 language, script_lines, hotwords, llm if options.get("use_llm") else None, warnings, notify,
+                **({"gap_reader": read_gaps} if windows else {}),
             )
             cues.extend(generated)
+            if self.use_workspace_script and generated:
+                # Keep this out of the digest of the original Resolve timeline.
+                timeline["require_complete_subtitles"] = True
+                selected_context = getattr(script_lines, "resolved", None)
+                if selected_context is not None:
+                    script_lines = selected_context
+                    hotwords = selected_context.hotwords
         manual_order = {id(cue): index for index, cue in enumerate(cues) if cue["source"] == "manual"}
         cues.sort(key=lambda cue: cue["start_frame"])
         manual_cue_indices = sorted(
@@ -1442,6 +1559,7 @@ class SubtitlePipeline:
             metadata = {
                 "timeline": timeline,
                 "source_digest": digest,
+                "sync_digest": sync_digest,
                 "manual": manual,
                 "manual_cue_indices": manual_cue_indices,
                 "script_lines": list(script_lines),
@@ -1467,7 +1585,7 @@ class SubtitlePipeline:
 
     def _transcribe_cues(
         self, audio, timeline, wave_data, free, defaults, language,
-        script_lines, hotwords, llm, warnings, notify,
+        script_lines, hotwords, llm, warnings, notify, *, gap_reader=None,
     ) -> tuple[list[dict], dict | None]:
         context = "人名与专有词：" + "、".join(hotwords) if hotwords else ""
         text, baseline = self._recognize(audio, wave_data, language, context)
@@ -1477,6 +1595,18 @@ class SubtitlePipeline:
             text = "".join(token["text"] for token in baseline)
         if "".join(token["text"] for token in baseline) != text:
             baseline = _align_episode(self.model_pool, audio, text, language, baseline)
+        if gap_reader is not None:
+            baseline = gap_reader(baseline)
+            text = "".join(token["text"] for token in baseline)
+        if self.use_workspace_script and script_lines and llm is None:
+            from .spoken_prefix import recover_prefixes
+            baseline, recovered = recover_prefixes(
+                baseline, script_lines, audio, self.model_pool, wave_data, free, timeline["fps"], language,
+            )
+            if recovered:
+                text = "".join(token["text"] for token in baseline)
+                timeline["spoken_prefixes"] = recovered
+                notify("aligning", f"已通过三段原声交叉核对找回 {len(recovered)} 处句首漏字。")
         sentence_breaks = {}
         position = 0
         for token in baseline:
@@ -1487,10 +1617,13 @@ class SubtitlePipeline:
         source = "asr"
         preferred_breaks = ()
         script_breaks = ()
+        speaker_breaks = ()
+        sentence_ends = ()
         supported = True
         if script_lines:
             if self.use_workspace_script:
-                revised, script_breaks, supported = workspace_dialogue(script_lines, text, hotwords)
+                (script_lines, hotwords, revised, script_breaks, supported,
+                 speaker_breaks, sentence_ends) = resolve_reference(script_lines, text, hotwords)
                 if not supported:
                     warnings.append("对白和所选集数缺少连续匹配，请核对剧本、集数和对白轨。")
                 notify("script", f"已核对 {len(script_lines)} 行剧本对白，匹配 {len(script_breaks)} 处句界。")
@@ -1542,10 +1675,40 @@ class SubtitlePipeline:
         baseline = _recover_collapsed_words(
             self.model_pool, audio, baseline, wave_data, free, timeline["fps"], defaults, language, hotwords,
         )
+        substitutions = []
+        timing_notes = []
+        if self.use_workspace_script and source != "llm" and len(revised) == len(text):
+            from .phrase_timing import recover_clocks
+            baseline, adjusted, timing_notes = recover_clocks(
+                self.model_pool, audio, baseline, text, wave_data, free, timeline["fps"], language,
+                sentence_breaks, sentence_ends, speaker_breaks, script_lines if supported else (),
+            )
+            if adjusted:
+                notify("aligning", f"已通过局部原声复核修正 {len(adjusted)} 处异常时码。")
+                timeline["local_timing_repairs"] = adjusted
+            if supported and script_lines and len(free) == 1 and free[0] == (0, timeline["duration"]):
+                # Variable-length substitutions must never bridge a manual caption.
+                from .phrase_display import map_offset, recover_display
+                (baseline, script_breaks, speaker_breaks, sentence_ends, substitutions) = recover_display(
+                    baseline, script_lines, script_breaks, speaker_breaks, sentence_ends, text,
+                )
+                if substitutions:
+                    source = "script"
+                    sentence_breaks = {map_offset(pos, substitutions): gap for pos, gap in sentence_breaks.items()}
+                    for note in timing_notes:
+                        for key in ("start", "end"):
+                            note[key] = map_offset(note[key], substitutions)
+        if speaker_breaks and source != "llm" and list(free) == [(0, timeline["duration"])]:
+            displayed = "".join(t["text"] for t in baseline)
+            timeline["speaker_offsets"] = sorted(speaker_breaks)
+            timeline["speaker_text_hash"] = hashlib.sha256(displayed.encode("utf-8")).hexdigest()
         cues = _fill_uncovered(
             baseline, free, timeline, wave_data, defaults, hotwords, source, preferred_breaks, sentence_breaks,
             script_breaks=script_breaks if source != "llm" else (),
-            original_reading=text if self.use_workspace_script and local_spelling else "",
+            speaker_breaks=speaker_breaks if source != "llm" else (),
+            sentence_ends=sentence_ends if source != "llm" else (),
+            original_reading=text if self.use_workspace_script and (local_spelling or substitutions) else "",
+            substitutions=substitutions, timing_notes=timing_notes,
         )
         if cues and not supported:
             cues[0].setdefault("_script_issues", []).append(_cue_issue(
@@ -1767,6 +1930,13 @@ class SubtitlePipeline:
         defaults = profile.subtitle if profile else SubtitleDefaults(**metadata["subtitle_defaults"])
         reference_lines = metadata["script_lines"] if script_lines is None else script_lines
         write_indices, selection = _subtitle_write_selection(cues, original)
+        if original.get("require_complete_subtitles") and any(
+            cues[index].get("source") in _GENERATED_CUE_SOURCES for index in selection["skipped_cue_indices"]
+        ):
+            return {
+                "timeline_id": None, "written_cues": 0, "audit": None,
+                "incomplete_subtitles": True, **selection,
+            }
         if not write_indices:
             return {"timeline_id": None, "written_cues": 0, "audit": None, **selection}
         source = self.bridge.inspect_timeline(original["id"])
@@ -1776,6 +1946,8 @@ class SubtitlePipeline:
         clips, _ = _dialogue_clips(selected, timeline)
         if _source_digest(timeline, clips) != metadata["source_digest"]:
             raise ValueError("源时间线或对白素材在审校期间发生变化，请重新生成审校稿。")
+        if metadata.get("sync_digest") and _sync_digest(_linked_sync_windows(source, timeline, clips)) != metadata["sync_digest"]:
+            raise ValueError("用于核对对白的 A2 同期声已变化，请重新生成审校稿。")
 
         final_name = defaults.name_prefix + original["name"]
         if final_name == original["name"]:
