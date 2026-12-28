@@ -12,6 +12,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache
+from itertools import accumulate
 from typing import Any
 
 from .chinese_lexicon import tag_words
@@ -42,6 +43,9 @@ _DEGREE = {"很", "更", "最", "颇", "太", "极", "非常", "相当", "十分
 _MODALS = {"能", "能否", "能够", "会", "得", "要", "应", "应该", "该", "可以", "必须", "愿", "愿意", "敢", "想", "请"}
 _NOMINAL = {"noun", "person", "dual", "adjective", "place", "english", "idiom"}
 _PREDICATIVE = {"verb", "dual", "auxiliary"}
+_TOTAL_ADVERBS = {"一共", "总共", "统共", "合计", "总计", "共计", "累计", "到底", "究竟"}
+_EACH_SUBJECT = re.compile(r"每一[\u3400-\u9fff](?=[都均也])")
+_SPOKEN_ID = re.compile(r"(?:号码|电话|手机号|尾号|编号|账号|验证码)(?:是|为)?([零〇一二三四五六七八九幺0-9０-９]{3,})\Z")
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,7 @@ class _Character:
     text: str
     start: float
     end: float
+    token_start: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +151,8 @@ def _expand_tokens(tokens: Iterable[Mapping[str, Any]]):
             protected.add(offset)
         prev_ascii_word = ascii_word
         for index, position in enumerate(displayed):
-            chars.append(_Character(raw[position], start + duration * index, start + duration * (index + 1)))
+            chars.append(_Character(raw[position], start + duration * index, start + duration * (index + 1),
+                                    token_start=index == 0))
     return chars, protected, punctuation, markers
 
 
@@ -418,8 +424,32 @@ def _clause_words(
     return words, interiors
 
 
+def _total_boundary(words: list[_Word]) -> int | None:
+    """A nominalized action can end in 的 before a complete quantity predicate."""
+    for i in range(1, len(words) - 2):
+        if words[i].kind != "relative" or words[i + 1].text not in _TOTAL_ADVERBS:
+            continue
+        if not any(w.kind in _PREDICATIVE for w in words[max(0, i - 4):i]):
+            continue
+        for j in range(i + 2, min(i + 5, len(words))):
+            word = words[j]
+            if word.kind == "number":
+                # A column label such as 总计三栏 is also a plausible noun phrase.
+                if j == i + 2 and words[i + 1].text in {"合计", "总计", "累计"}:
+                    break
+                if (re.search(r"[\d零〇一二两三四五六七八九十百千万亿几多]", word.text)
+                        and all(w.kind in _NOMINAL | {"number", "classifier", "particle", "unknown"}
+                                for w in words[j + 1:])):
+                    return words[i].end
+                break
+            if word.kind not in _PREDICATIVE | {"aspect"}:
+                break
+    return None
+
+
 def _lexical_phrases(
     text: str, stops: set[int], protected: set[int], max_width: int, *, editorial: bool = False,
+    totals: dict[tuple[int, int], int] | None = None,
 ) -> tuple[set[int], dict[int, tuple[int, float]], dict[int, float], set[int]]:
     interiors = set()
     phrases = {}
@@ -434,6 +464,10 @@ def _lexical_phrases(
             and word.start not in positions and word.end not in positions
         )
         _clause_phrases(words, max_width, phrases, joins, None if editorial else particles)
+        if totals is not None and "的" in text[first:last]:
+            edge = _total_boundary(words)
+            if edge is not None:
+                totals[first, last] = edge
         first = last
     return interiors, phrases, joins, particles
 
@@ -667,6 +701,57 @@ def _reading_groups(ranges, cues, common_ends, min_frames):
             shortage = 0
 
 
+def _restore_sentence_breaks(cues, fit, text, chars, marks, supported, fps, min_frames):
+    """Recover a real sentence pause hidden inside a single display cue."""
+    # Only two independent word clocks and a real breath justify another cue.
+    pauses = {i for i in supported if marks[i] == 2 and chars[i].token_start
+              and chars[i].start - chars[i - 1].end >= 0.20 - 1e-9}
+    if not pauses:
+        return cues
+    offsets = list(accumulate((len(c["text"]) for c in cues), initial=0))
+    ranges = list(zip(offsets, offsets[1:]))
+    for i in reversed(range(len(ranges))):
+        a, b = ranges[i]
+        # Don't turn the tail of a longer clause into its own subtitle.
+        if (a and a not in marks) or (b < len(text) and b not in marks):
+            continue
+        row = cues[i]
+        if row["end_frame"] - row["start_frame"] < 2 * min_frames:
+            continue
+        cuts = [k for k in range(a + 1, b) if k in pauses]
+        if len(cuts) != 1:
+            continue
+        k, = cuts
+        # A short enumeration marker has a breath on each side. Don't
+        # isolate arbitrary one- or two-character fragments.
+        ordinal = (b in supported and chars[b].token_start
+                   and re.fullmatch(r"第[一二三四五六七八九十1-9]", text[k:b])
+                   and chars[b].start - chars[b - 1].end >= 0.20 - 1e-9)
+        if visual_char_len(text[a:k]) < 3 or (visual_char_len(text[k:b]) < 3 and not ordinal):
+            continue
+        trial = ranges[:i] + [(a, k), (k, b)] + ranges[i + 1:]
+        try:
+            fitted = fit(trial)
+        except ValueError:
+            continue  # An optional display split must not invalidate the original layout.
+        left, right = fitted[i:i + 2]
+        if (left["start_frame"] != row["start_frame"] or right["end_frame"] != row["end_frame"]
+                or fitted[:i] != cues[:i] or fitted[i + 2:] != cues[i + 1:]):
+            continue
+        # Frame rounding may leave the first clause one frame short. Borrow
+        # only from an adjacent cue and never lag the next word by over a frame.
+        if (left["end_frame"] - left["start_frame"] == min_frames - 1
+                and left["end_frame"] == right["start_frame"]
+                and right["start_frame"] <= chars[k].start * fps + 1e-9):
+            left["end_frame"] += 1
+            right["start_frame"] += 1
+        if (abs(right["start_frame"] - math.floor(chars[k].start * fps + 1e-9)) <= 1
+                and left["end_frame"] >= math.ceil(chars[k - 1].end * fps - 1e-9) - 1
+                and all(c["end_frame"] - c["start_frame"] >= min_frames for c in (left, right))):
+            cues, ranges = fitted, trial
+    return cues
+
+
 def segment_timed_tokens(
     tokens: Iterable[Mapping[str, Any]], fps: float, *, hotwords: Iterable[str] = (),
     name_aliases: Iterable[str] = (),
@@ -711,8 +796,9 @@ def segment_timed_tokens(
     # changes. The timed characters and hard acoustic ties are shared.
     if editorial:
         protected.update(acoustic)
+    totals = {} if not editorial and "的" in text else None
     interiors, phrases, joins, particles = _lexical_phrases(
-        text, phrase_stops, protected, max_visual_chars, editorial=editorial)
+        text, phrase_stops, protected, max_visual_chars, editorial=editorial, totals=totals)
     # An acoustic tie can also bridge two entire words. If the combined
     # span cannot fit, recover the original boundary choices, keeping the tie.
     if acoustic and not editorial:
@@ -753,6 +839,56 @@ def segment_timed_tokens(
         return _fit_frames(chars, ranges, islands, assignments, pauses | sentence_pauses, fps,
                            timeline_frames, min_frames, gap_snap_sec, inward_snap_frames)
 
+    cues = _best_reading(optimize, fit, phrases, joins, min_frames)
+    if script_breaks:
+        cues = _restore_sentence_breaks(cues, fit, text, chars, sentence_breaks, script_breaks, fps, min_frames)
+    # Standard amounts and digits are already locked by script_display. A
+    # dictated ID with the spoken variant 幺 may instead be tagged as a name.
+    dictated = not editorial and "幺" in text
+    each = script_layout and not editorial and "每一" in text
+    if not totals and not dictated and not each:
+        return cues
+    # Only a complete clause occupying two contiguous cues may exchange words.
+    # Preserve the outer frames, count, peak width and any stronger break evidence.
+    offsets = list(accumulate((len(c["text"]) for c in cues), initial=0))
+    stops = phrase_stops | preferred | markers.keys() | (sentence_breaks or {}).keys()
+    for i, (left, right) in enumerate(zip(cues, cues[1:])):
+        first, old, last = offsets[i:i + 3]
+        edge = totals.get((first, last)) if totals else None
+        if (each and edge is None and (first == 0 or first in phrase_stops)
+                and (last == len(text) or last in phrase_stops)):
+            subject = _EACH_SUBJECT.search(text, max(first, old - 2), last)
+            if (subject and subject.start() < old < subject.end()
+                    and all(chars[k].token_start and _distinct_word_times(chars, k)
+                            for k in range(subject.start() + 1, subject.end()))):
+                edge = subject.end()
+        if (dictated and edge is None and (first == 0 or first in phrase_stops)
+                and (last == len(text) or last in phrase_stops)):
+            number = _SPOKEN_ID.search(text, first, last)
+            if number and "幺" in number[1] and number.start(1) < old:
+                edge = number.start(1)
+        if edge is None or edge == old or edge in protected:
+            continue
+        if any(k in stops or gaps[k] >= 4 - 1e-9 for k in range(first + 1, last)):
+            continue
+        if (not chars[edge].token_start or not _distinct_word_times(chars, edge)
+                or assignments[edge - 1] != assignments[edge]):
+            continue
+        if left["end_frame"] != right["start_frame"]:
+            continue
+        frame = math.floor(start_frames[edge] + 1e-9)
+        if frame - left["start_frame"] < min_frames or right["end_frame"] - frame < min_frames:
+            continue
+        before, after = text[first:edge], text[edge:last]
+        peak = max(visual_char_len(left["text"]), visual_char_len(right["text"]))
+        if not all(3 <= visual_char_len(s) <= peak for s in (before, after)):
+            continue
+        left.update(text=before, end_frame=frame)
+        right.update(text=after, start_frame=frame)
+    return cues
+
+
+def _best_reading(optimize, fit, phrases, joins, min_frames):
     ranges = optimize(phrases, joins)
     try:
         cues = fit(ranges)

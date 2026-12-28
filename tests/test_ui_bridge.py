@@ -240,6 +240,92 @@ class IncrementalLogReaderTests(unittest.TestCase):
             self.assertEqual(third["offset"], len(b"short\n"))
 
 
+class PreferenceRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "界面设置.json"
+        self.enterContext(mock.patch.object(ui, "APP_DIR", self.root))
+        self.enterContext(mock.patch.object(ui, "SETTINGS_PATH", self.path))
+        self.enterContext(mock.patch.object(ui, "default_installation", return_value=""))
+        self.enterContext(mock.patch.object(ui, "default_resolve_home", return_value=""))
+        self.enterContext(mock.patch.object(ui, "probe_environment", return_value={}))
+        ui.write_json(self.path, {"title": "已保存", "plan_only": True, "analysis_mode": "thorough"})
+
+    def test_unreadable_settings_never_replaced_by_defaults_on_autosave_or_close(self):
+        original = self.path.read_bytes()
+        with mock.patch.object(ui, "_read_preferences", side_effect=PermissionError("locked")):
+            api = ui.DesktopApi()
+            with self.assertRaisesRegex(RuntimeError, "读取界面设置"):
+                api.get_initial_state()
+        self.assertFalse(api.save_preferences({"title": "默认值"})["ok"])
+        self.assertTrue(api.handle_native_closing())
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_initial_read_retried_and_original_preferences_restored(self):
+        with mock.patch.object(ui, "_read_preferences", side_effect=PermissionError("locked")):
+            api = ui.DesktopApi()
+        state = api.get_initial_state()
+        self.assertEqual(state["preferences"]["title"], "已保存")
+        self.assertIs(state["preferences"]["plan_only"], True)
+        self.assertEqual(state["preferences"]["analysis_mode"], "thorough")
+        self.assertTrue(api.save_preferences({"title": "修改后"})["ok"])
+        self.assertEqual(ui.read_json(self.path)["title"], "修改后")
+
+    def test_malformed_settings_backed_up_only_on_edit(self):
+        original = b'{"title": "broken'
+        self.path.write_bytes(original)
+        idle = ui.DesktopApi()
+        self.assertIn("损坏", idle.footer_notice)
+        self.assertFalse(idle.window_request_close()["needsConfirm"])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.root.glob("*.bak")), [])
+        api = ui.DesktopApi()
+        self.assertTrue(api.save_preferences({"title": "改过"})["ok"])
+        self.assertEqual(ui.read_json(self.path)["title"], "改过")
+        self.assertEqual([b.read_bytes() for b in self.root.glob("*.bak")], [original])
+
+    def test_save_error_retries_dirty_values_after_read_recovers(self):
+        api = ui.DesktopApi()
+        with mock.patch.object(ui, "_read_preferences", side_effect=PermissionError("locked")):
+            self.assertFalse(api.save_preferences({"title": "新值"})["ok"])
+        self.assertEqual(ui.read_json(self.path)["title"], "已保存")
+        self.assertTrue(api.save_preferences({})["ok"])
+        self.assertEqual(ui.read_json(self.path)["title"], "新值")
+
+    def test_windows_merge_actual_changes_and_idle_exit_keeps_latest_task(self):
+        idle, first, second = (ui.DesktopApi() for _ in range(3))
+        first.job_dir = self.root / "新任务"
+        self.assertTrue(first.save_preferences({"title": "新标题"})["ok"])
+        self.assertTrue(second.save_preferences({**second._preferences, "ui_theme": "light"})["ok"])
+        self.assertTrue(second.save_preferences({"episode_selection": "12"})["ok"])
+        self.assertTrue(first.save_preferences({"script": "台词"})["ok"])
+        before = self.path.read_bytes()
+        with mock.patch.object(ui, "write_json") as write:
+            self.assertTrue(idle.handle_native_closing())
+            write.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), before)
+        saved = ui.read_json(self.path)
+        self.assertEqual(saved["last_job"], str(first.job_dir))
+        self.assertEqual(saved["title"], "新标题")
+        self.assertEqual(saved["ui_theme"], "light")
+        self.assertEqual(saved["script"], "台词")
+        self.assertEqual(saved["episode_selection"], "12")
+
+    def test_concurrent_saves_on_two_windows_keep_distinct_updates(self):
+        first, second = ui.DesktopApi(), ui.DesktopApi()
+        barrier, outcomes = threading.Barrier(2), []
+        def edit(api, params):
+            barrier.wait(2)
+            outcomes.append(api.save_preferences(params))
+        t = threading.Thread(target=edit, args=(first, {"title": "并发1"}))
+        t.start()
+        edit(second, {"episode_selection": "77"})
+        t.join(3)
+        self.assertEqual([o["ok"] for o in outcomes], [True, True], outcomes)
+        saved = ui.read_json(self.path)
+        self.assertEqual((saved["title"], saved["episode_selection"]), ("并发1", "77"))
+
+
 class SettingsAndDesktopApiTests(unittest.TestCase):
     def test_settings_json_preserves_legacy_keys_and_persists_ui_theme(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -484,11 +570,21 @@ while time.time() < deadline:
                     self.assertTrue((work / "cancel.requested").is_file())
                     self.assertEqual(finished["message"], "续跑已安全停止")
 
-    def test_load_real_acceptance_task_preserves_full_episode_detail(self):
-        sample_dir = ROOT / "验收" / "v0.2.2" / "完整包实机"
-        if not (sample_dir / "status.json").is_file():
-            self.skipTest("Acceptance sample directory not present")
+    def test_load_completed_task_preserves_full_episode_detail(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # The recorded DRP must be inside this job. Make a portable fixture
+            # instead of depending on a previous workstation's absolute path.
+            sample_dir = Path(tmp).resolve() / "历史任务"
+            project = sample_dir / "成品" / "第4集.drp"
+            project.parent.mkdir(parents=True)
+            project.touch()
+            detail = "已核对本集素材与剪点。" * 16 + "剪辑插件原版"
+            binding = {"name": "第4集", "verified": True}
+            ui.write_json(sample_dir / "status.json", {
+                "state": "completed", "progress": 100, "drp": str(project),
+                "episodes": [{"episode": "4", "state": "completed",
+                              "message": detail, "binding": binding}],
+            })
             with mock.patch.object(ui, "SETTINGS_PATH", Path(tmp) / "界面设置.json"):
                 api = ui.DesktopApi()
                 res = api.load_existing_task_path(str(sample_dir))
@@ -499,9 +595,11 @@ while time.time() < deadline:
                 ep = rt["episodes"][0]
                 self.assertEqual(ep["name"], "第 4 集")
                 # Must NOT truncate long episode details at 147 chars
-                self.assertIn("剪辑插件原版", ep["detail"])
-                self.assertIsInstance(ep["binding"], dict)
+                self.assertEqual(ep["detail"], detail)
+                self.assertEqual(ep["binding"], binding)
                 self.assertTrue(rt["hasResultDir"])
+                project.unlink()
+                self.assertFalse(api.poll_runtime(0)["hasResultDir"])
 
     def test_save_preferences_and_start_job_do_not_clobber_user_edited_installation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -878,6 +976,49 @@ class ScoreWorkspaceBridgeTests(unittest.TestCase):
         self.assertIn("字幕尾帧任务", blocked["error"])
         self.assertFalse(self.work_root.exists())
 
+    def test_two_windows_serialize_all_submissions_until_edit_exits(self):
+        first, second = self.api, ui.DesktopApi()
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        values = {"output_root": str(self.app / "out")}
+        with (mock.patch.object(ui, "validated_settings", return_value=(values, "test-python")),
+              mock.patch.object(ui, "probe_environment", return_value={}),
+              mock.patch.object(ui.subprocess, "Popen", return_value=proc) as launch):
+            self.assertTrue(first.start_job({})["ok"])
+            try:
+                for attempt in (second.start_job({}), second.resume_job({}),
+                                second.score_workspace_request("start", {}),
+                                second.subtitle_workspace("commit", {})):
+                    self.assertFalse(attempt["ok"])
+                    self.assertIn("其他工作台窗口", attempt["error"])
+                self.assertEqual(launch.call_count, 1)
+                self.assertFalse(self.work_root.exists())
+                self.assertEqual(len(list((self.app / "out").iterdir())), 1)
+            finally:
+                proc.poll.return_value = 0
+                first.poll_runtime()
+            self.assertIsNone(first._task_lock)
+            self.assertTrue(second.start_job({})["ok"])
+            second.poll_runtime()
+            self.assertEqual(launch.call_count, 2)
+
+    def test_subtitle_lock_released_when_poll_reports_idle(self):
+        other = ui.DesktopApi()
+        client = self.api._subtitle_workspace = mock.Mock()
+        client.process.poll.return_value = None
+        client.request.return_value = {"ok": True}
+        client.busy = True
+        self.assertTrue(self.api.subtitle_workspace("start", {})["ok"])
+        try:
+            self.assertIn("其他工作台窗口", other.start_job({})["error"])
+        finally:
+            client.busy = False
+            self.api.subtitle_workspace("poll", {})
+        self.assertIsNone(self.api._task_lock)
+        with mock.patch.object(ui, "validated_settings", side_effect=ValueError("未选择剧本")):
+            self.assertEqual(other.start_job({})["error"], "未选择剧本")
+        self.assertIsNone(other._task_lock)
+
     def test_unreadable_status_does_not_hide_a_registered_live_worker(self):
         job_id, work = self._registered_job()
         ui.write_json(work / "status.json", {})
@@ -889,6 +1030,67 @@ class ScoreWorkspaceBridgeTests(unittest.TestCase):
             self.assertTrue(self.api.window_request_close()["needsConfirm"])
             self.assertFalse(self.api.window_confirm_stop_and_close()["ok"])
             self.assertFalse(self.api.close_when_finished)
+
+    def test_owned_worker_still_blocks_when_registration_disappears(self):
+        job_id, work = self._registered_job()
+        with mock.patch("engine.score_workspace._live_process_token", return_value="worker"):
+            self.assertTrue(self.api.score_workspace_request("status")["busy"])
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        self.api._score_workspace._worker = (work, proc)
+        (self.work_root / "active.json").unlink()
+        with mock.patch.object(self.api, "_start_worker") as launch:
+            status = self.api.score_workspace_request("status")
+            self.assertEqual(status["active_job_id"], job_id)
+            self.assertTrue(status["busy"])
+            self.assertFalse(self.api.start_job({})["ok"])
+            self.assertFalse(self.api.subtitle_workspace("start", {})["ok"])
+            self.assertTrue(self.api.window_request_close()["needsConfirm"])
+            launch.assert_not_called()
+        proc.poll.return_value = 0
+        self.assertFalse(self.api.score_workspace_request("status")["busy"])
+
+    def test_corrupt_registration_blocks_competing_work_and_recovers(self):
+        job_id, work = self._registered_job()
+        registration = self.work_root / "active.json"
+        saved = registration.read_bytes()
+        registration.write_bytes(b'{')
+        for action in ("status", "context", "start"):
+            activity = self.api.score_workspace_request(action, {})
+            self.assertFalse(activity["ok"])
+            self.assertTrue(activity["busy"])
+            self.assertTrue(activity["status_unknown"])
+            self.assertIsNone(activity["active_job_id"])
+        self.assertIn("核实", self.api.start_job({})["error"])
+        self.assertIn("核实", self.api.subtitle_workspace("overview", {})["error"])
+        self.assertEqual(registration.read_bytes(), b'{')
+        self.assertFalse((work / "cancel.requested").exists())
+        registration.write_bytes(saved)
+        with mock.patch("engine.score_workspace._live_process_token", return_value="worker"):
+            status = self.api.score_workspace_request("status")
+            self.assertTrue(status["ok"])
+            self.assertEqual(status["active_job_id"], job_id)
+
+    def test_inaccessible_registration_allows_idle_close_without_cancel(self):
+        _, work = self._registered_job()
+        with mock.patch("engine.score_workspace._read_launch", side_effect=PermissionError("locked")):
+            self.assertTrue(self.api.score_workspace_request("status")["busy"])
+            self.assertFalse(self.api.window_request_close()["needsConfirm"])
+        self.assertFalse((work / "cancel.requested").exists())
+
+    def test_lock_error_preserves_known_live_worker_identity(self):
+        job_id, work = self._registered_job()
+        with mock.patch("engine.score_workspace._live_process_token", return_value="worker"):
+            self.api.score_workspace_request("status")
+        proc = mock.Mock()
+        proc.poll.return_value = None
+        self.api._score_workspace._worker = (work, proc)
+        with mock.patch("engine.score_workspace._workspace_lock", side_effect=PermissionError("locked")):
+            status = self.api.score_workspace_request("status")
+            self.assertTrue(status["busy"])
+            self.assertTrue(status["status_unknown"])
+            self.assertEqual(status["active_job_id"], job_id)
+            self.assertTrue(self.api.window_request_close()["needsConfirm"])
 
     def test_close_requests_cancellation_and_waits_for_registered_process_to_exit(self):
         job_id, work = self._registered_job()

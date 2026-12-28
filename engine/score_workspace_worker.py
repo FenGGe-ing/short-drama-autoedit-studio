@@ -253,6 +253,8 @@ class EditCopy:
         self.job_id=request.get('job_id')
         self.library_index=library_index
         self.source_id=request['timeline_id']
+        names=request.get('timeline_names')
+        self.expected_name=names.get(self.source_id) if isinstance(names,dict) else None
         self.project_id=request['project_id']
         self.include_music=request.get('include_music',True)
         self.include_sfx=request.get('include_sfx',True)
@@ -303,6 +305,8 @@ class EditCopy:
             manager=app.GetProjectManager()
             project,source=project_timeline(manager,self.project_id,self.source_id)
             self.source_name=source.GetName()
+            if self.expected_name and self.expected_name!=self.source_name:
+                raise UnsafeScoreEdit('所选时间线已改名，请刷新时间线后重新选择')
             self.script_sources={}
             if self.include_music and self.job.get('_score_script'):
                 from episode_context import selected_timelines
@@ -324,6 +328,8 @@ class EditCopy:
                 existing={check(t.GetUniqueId(),'无法核对已有时间线身份') for t in timelines(project)}
                 project,source=project_timeline(manager,self.project_id,self.source_id)
                 _require_current(project,self.source_id,'达芬奇已切换时间线，请刷新后重试')
+                if source.GetName()!=self.source_name:
+                    raise UnsafeScoreEdit('复制前所选时间线已改名，请刷新时间线后重新选择')
                 draft=source.DuplicateTimeline(self.draft_name)
                 check(draft,'达芬奇无法复制所选时间线')
                 draft_id=draft.GetUniqueId()
@@ -853,7 +859,7 @@ def run_task(work):
             title='音乐' if role=='music' else '音效'
             mode={'manual':'手动指定','virtual':'虚拟素材库','automatic':'自动查找'}[source['mode']]
             print(f"{title}来源 · {mode} · {source['candidates']} 个候选",flush=True)
-        library_index=index_libraries(music,effects)
+        library_index=index_libraries(music,effects,registered=job.get('_virtual_audio'))
         for index,item in enumerate(progress.items):
             check_cancel(job,work)
             progress.start_item(index)

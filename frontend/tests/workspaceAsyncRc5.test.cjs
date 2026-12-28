@@ -29,6 +29,9 @@ const types = mocks["@/lib/types"] = load("lib/types.ts");
 mocks["@/lib/modelApi"] = load("lib/modelApi.ts");
 mocks["@/lib/utils"] = load("lib/utils.ts");
 mocks["@/lib/workspaceScript"] = load("lib/workspaceScript.ts");
+mocks["@/lib/timelineCatalog"] = load("lib/timelineCatalog.ts");
+mocks["./timelineDetails"] = load("store/timelineDetails.ts");
+mocks["./taskActivity"] = load("store/taskActivity.ts");
 mocks["./workspaceScript"] = load("store/workspaceScript.ts");
 const app = mocks["./appStore"] = load("store/appStore.tsx");
 const { useScoreWorkspace } = load("store/scoreWorkspace.ts");
@@ -57,7 +60,7 @@ async function mount(t, overrides = {}, child = null, subtitleActive = false) {
   const state = {};
   function Probe() {
     state.app = app.useAppStore();
-    state.score = useScoreWorkspace(true, false);
+    state.score = useScoreWorkspace(true);
     state.sub = useSubtitleWorkspace(subtitleActive);
     return child;
   }
@@ -489,7 +492,8 @@ test("v040 editing the destination during a pending preflight cancels submission
   const s = await mountModel(t, remote);
   const probe = Promise.withResolvers();
   bridge.probe_environment = () => probe.promise;
-  const start = s.app.startJob();
+  let start;
+  await act(async () => { start = s.app.startJob(); });
   await act(async () => s.app.setModelApiDirty(true));
   await act(async () => { probe.resolve({ modelApi: remote }); await start; });
   assert.equal(s.calls.edits.length, 0);

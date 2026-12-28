@@ -22,7 +22,10 @@ class BundledModelTests(unittest.TestCase):
             for path in (script, media/'1-1-1.mp4', installation/'runtime/ffmpeg.exe',
                          installation/'runtime/ffprobe.exe', portable/'runtime/llama-server.exe',
                          portable/'models/main.gguf', portable/'models/vision.gguf', portable/'models/shard.gguf'):
-                path.touch()
+                if path.is_relative_to(portable):
+                    path.write_bytes(b'fixture')
+                else:
+                    path.touch()
             settings = dict(installation=str(installation), script=str(script), media_root=str(media),
                             episode_selection='1', cache_root=str(root/'缓存'), plan_only=True)
             config = dict(label='包内 Qwen4', server='runtime/llama-server.exe', model='models/main.gguf',

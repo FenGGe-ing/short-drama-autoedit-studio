@@ -43,6 +43,15 @@ def _run(job,work,rows,root):
         raise RuntimeError(f'独立语音进程退出码 {child.returncode}')
 
 
+def edit_options(job,work):
+    """Keep PyTorch's CUDA context out of the long-lived local editing process."""
+    from model_policy import bundled_local
+    if (job.get('_planning_cpu') or os.environ.get('XIAOZHI_AUTOEDIT_DEVICE', '').lower() == 'cpu'
+            or not bundled_local(job)):
+        return {}
+    return {'transcriber': isolated(job,work)}
+
+
 def isolated(job,work):
     """The existing speech() reader deduplicates rows and skips completed caches."""
     def run(rows,root,*,force_cpu=False):
@@ -50,8 +59,11 @@ def isolated(job,work):
             return evidence.recognize(rows,root,force_cpu=force_cpu)
         try:
             print('语音识别 · 独立进程核对对白与字音时码',flush=True)
+            initial=evidence._speech_models(root)
             _run(job,work,rows,root)
             models=evidence._speech_models(root)
+            if models!=initial:
+                raise ValueError('识别期间语音模型发生变化，必须重新核对')
             verified=[evidence._speech_units(row,models) for row in rows]
             if any(units is None for units in verified):
                 raise ValueError('字音时码的来源或范围未通过复核')

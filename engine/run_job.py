@@ -238,7 +238,12 @@ def prepare(job, work, *, source_rows=None):
         pool=job.get('_model_pool')
         if pool:
             pool.close()
-        edit = plan(dict(job, _planning_cpu=True, music_model_cpu=True), work, source_rows=source_rows)
+        try:
+            edit = plan(dict(job, _planning_cpu=True, music_model_cpu=True), work, source_rows=source_rows)
+        finally:
+            # A one-episode CPU retry must not bind the next episode to that device.
+            if pool:
+                pool.close()
     check_cancel(job, work)
     if not edit.get('segments'):
         raise ValueError('没有可用的画面区间，请检查素材和剧本是否同一集。')
@@ -312,7 +317,10 @@ def preload_speech(job, work, episodes, publish):
     if gathered:
         publish('running',12,f'正在识别 {len(evidence)} 集的对白及词时码，共 {len(gathered)} 条源片')
         try:
-            speech(gathered,root,force_cpu=job.get('_planning_cpu',False))
+            from score_speech import edit_options
+            speech(gathered,root,force_cpu=job.get('_planning_cpu',False),**edit_options(job,work))
+        except CancelledError:
+            raise
         except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
             print(f'批量对白分析中断，分集继续使用已完成的证据：{exc}',flush=True)
     return evidence
@@ -446,10 +454,11 @@ def batch(job, work, state, history=None):
                     edit = accepted.pop(ep)
                     print(f'第{ep}集已核对已有剪辑决定，继续核对工程。', flush=True)
                 else:
-                    if source_rows and all('units' in source for source in source_rows):
-                        subjob['_model_pool']=model_pool
-                    else:
+                    if not source_rows or any('units' not in source for source in source_rows):
                         model_pool.close()
+                    # The empty pool binds only when the first model request is sent.
+                    # A speech retry can finish without a server, then reuse one host.
+                    subjob['_model_pool']=model_pool
                     def api_update(message, finished):
                         row['message'] = message
                         if finished:

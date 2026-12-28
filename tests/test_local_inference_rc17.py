@@ -55,7 +55,7 @@ class PlacementTests(unittest.TestCase):
                 memory = (free,12288) if free is not None else None
                 args,(limit,cpu) = lm.edit_arguments(profile,memory)
                 self.assertTrue(512 <= limit <= 1536)
-                self.assertFalse(cpu)
+                self.assertEqual(cpu,mode=='thorough' and free is not None and free<4060)
                 if free in (None, 5850, 11200):
                     self.assertEqual(limit,1536)
                 if free in (4270,4600):
@@ -141,12 +141,45 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(self.trace([low]*7,[(4100,8192),(175,8192),(5850,8192)]),
                          [(512,False),0,1,'end',(512,False),2,3,4,5,6,'end'])
 
-    def test_cache_boundary_and_no_automatic_device_change(self):
-        for free,expected in ((0,512),(4659,512),(4660,768),(5149,768),
+    def test_cache_boundary_when_projector_fits(self):
+        for free,expected in ((4060,512),(4659,512),(4660,768),(5149,768),
                               (5150,1024),(5849,1024),(5850,1536)):
             args,placement=lm.edit_arguments(self.profile,(free,8188))
             self.assertEqual(placement,(expected,False))
             self.assertNotIn('--no-mmproj-offload',args)
+
+    def test_tight_memory_moves_only_image_encoding_once(self):
+        for free in (0, 3491, 4059):
+            full, _ = lm.edit_arguments(self.profile,(4060,8192))
+            tight, decision = lm.edit_arguments(self.profile,(free,8192))
+            self.assertEqual(tight,full+['--no-mmproj-offload'])
+            self.assertEqual(decision,(512,True))
+        self.assertEqual(self.trace([(5500,68)]*4,[(3491,8192)]),
+                         [(512,True),0,1,2,3,'end'])
+        self.assertEqual(self.trace([(5500,68)]*4,[(5300,8192),(250,8192),(3890,8192)]),
+                         [(1024,False),0,1,'end',(512,True),2,3,'end'])
+        manual = dict(self.profile, arguments=self.profile['arguments']+['--mmproj-offload'])
+        self.assertEqual(lm.edit_arguments(manual,(3000,8192))[1], (512,False))
+
+    def test_telemetry_tracks_current_episode_on_a_reused_host(self):
+        raw=fixture.request_body('sound_spots',1450)
+        with self.fx.fake_host(*[fixture.reply() for _ in range(3)]) as (sent,host), \
+                patch.object(ev,'_gpu_memory_mib',return_value=(3491,8192)), \
+                ev.ModelPool(self.work) as pool:
+            for ep in ('46','47','private text'):
+                job=dict(self.job,episode=ep,evidence_cache=None,_model_pool=pool)
+                with ev.task_model(job,self.work,True) as request:
+                    request(fixture.ROUTE,raw)
+            self.assertEqual(host.call_count,1)
+            self.assertEqual(sent,[policy.prepare_request(self.profile,raw)]*3)
+        content=(self.work/'模型请求测时.jsonl').read_text('utf8')
+        entries=[json.loads(line) for line in content.splitlines()]
+        self.assertEqual([x.get('episode') for x in entries],['46','47',None])
+        self.assertEqual(len({x['host_id'] for x in entries}),1)
+        self.assertEqual({(x['device'],x['image_device'],x['expert_cache_mib']) for x in entries},
+                         {('gpu','cpu',512)})
+        self.assertNotIn('private text',content)
+        self.assertIsNone(ev._request_episode.get())
 
     def test_no_restart_on_short_cached_prompt_bad_telemetry_or_high_headroom(self):
         slow=(4000,49)
@@ -214,6 +247,16 @@ class PlacementTests(unittest.TestCase):
             for job,cuda in ((self.job,False),(dict(self.job,model_profile_file='custom'),True)):
                 with ev.task_model(dict(job,evidence_cache=None),self.work,cuda) as request:
                     request(fixture.ROUTE,raw)
+
+    def test_cpu_worker_checks_cancellation_without_probing_graphics(self):
+        owned = dict(self.job, evidence_cache=None, _cancel_file=str(self.work/'cancel.requested'))
+        with self.fx.fake_host(fixture.reply()), \
+                patch.object(ev,'_gpu_memory_mib',side_effect=AssertionError), \
+                patch.object(lm,'request_with_progress',wraps=lm.request_with_progress) as watch:
+            with ev.task_model(owned,self.work,False) as request:
+                request(fixture.ROUTE,fixture.request_body('sound_spots',1450))
+        watch.assert_called_once()
+        self.assertTrue(callable(watch.call_args.kwargs['check_cancel']))
 
 
 class ProgressTests(unittest.TestCase):

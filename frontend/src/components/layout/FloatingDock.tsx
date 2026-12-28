@@ -14,6 +14,7 @@ export function FloatingDock({ subtitleBusy, scoreBusy }: { subtitleBusy: boolea
   const {
     activeView,
     ready,
+    activity,
     setActiveView,
     values,
     environment,
@@ -62,7 +63,9 @@ export function FloatingDock({ subtitleBusy, scoreBusy }: { subtitleBusy: boolea
         {/* Left Status / Task Info */}
         <div className="min-w-0 flex-1">
           <BlurSwap swapKey={leftModeKey} yOffset={4} blurPx={4}>
-            {(modelApiDirty || modelIssue) && !modelApiSaving && !runtime.busy && !scoreBusy ? (
+            {activity.notice && !runtime.busy ? (
+              <p role="status" className="pl-1 text-[12.5px] font-medium">{activity.notice}</p>
+            ) : (modelApiDirty || modelIssue) && !modelApiSaving && !runtime.busy && !scoreBusy ? (
               <p role="status" className="pl-1 text-[12.5px] font-medium text-[var(--text-primary)]">
                 {modelApiDirty ? "请先完成模型设置，再开始剪辑。" : modelIssue}
               </p>
@@ -157,13 +160,14 @@ export function FloatingDock({ subtitleBusy, scoreBusy }: { subtitleBusy: boolea
             size="md"
             className="bg-[var(--action-primary-bg)] text-[var(--action-primary-fg)] hover:bg-[var(--action-primary-hover)]"
           >
-            <GlassButtonGroupItem disabled={!ready || runtime.busy || subtitleBusy || scoreBusy || modelApiSaving || modelApiDirty || !!modelIssue} onClick={startJob} className="min-w-[118px]">
+            <GlassButtonGroupItem disabled={!ready || activity.blocked || runtime.busy || subtitleBusy || scoreBusy || modelApiSaving || modelApiDirty || !!modelIssue} onClick={startJob} className="min-w-[118px]">
               {runtime.busy
                 ? <Loader2 aria-hidden="true" className="animate-spin" />
                 : values.plan_only
                   ? <Sparkles aria-hidden="true" />
                   : <Play aria-hidden="true" className="fill-current" />}
-              {runtime.busy ? "运行中…" : subtitleBusy ? "字幕尾帧制作中" : scoreBusy ? "配乐音效制作中" : modelApiSaving ? "保存设置中…" : runLabel}
+              {runtime.busy ? "运行中…" : activity.submitting ? "请稍候…" : subtitleBusy ? "字幕尾帧制作中" :
+                activity.score === "unknown" ? "状态待确认" : scoreBusy ? "配乐音效制作中" : modelApiSaving ? "保存设置中…" : runLabel}
             </GlassButtonGroupItem>
           </GlassButtonGroup>
         </GlassButtonGroup>

@@ -16,6 +16,7 @@ from build_release import (APPLICATION_ESSENTIAL, BASELINE, LAUNCHER, MANIFEST, 
 from build_ui_update import (VERSION, verify_glass_source,
                              verify_source_hygiene, verify_ui_version)
 import portable_delta
+import wuc_build
 
 
 FOLDER_NAME = f'自动剪辑工作台_{VERSION}_免安装'
@@ -283,6 +284,8 @@ def assemble(dependencies=None, icon=ICON, *, subtitle_kit=None, dependency_over
     print('正在核对本地便携组件', flush=True)
     files, checks, expected_models = portable_files(dependencies, subtitle_kit=subtitle_kit,
                                                     dependency_overlay=dependency_overlay)
+    wuc_build.add_bridge(files)
+    checks[wuc_build.OUTPUT.as_posix()] = info(files[wuc_build.OUTPUT])
     needed = sum(len(v) if isinstance(v, bytes) else v.stat().st_size for v in files.values())
     if shutil.disk_usage(releases).free < needed:
         raise OSError(f'存放完整包的磁盘空间不足，文件合计 {needed/GIB:.2f} GiB。')

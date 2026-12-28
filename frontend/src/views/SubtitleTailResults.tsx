@@ -142,7 +142,7 @@ function TailReview({ job, episode, workspace, disabled }: {
 export function SubtitleTailResults({ workspace, job }: { workspace: SubtitleWorkspaceState; job: SubtitleJob }) {
   const { runtime } = useAppStore();
   const [episodeId, setEpisodeId] = useState("");
-  const disabled = workspace.busy || workspace.pending || runtime.busy;
+  const disabled = workspace.busy || workspace.pending || workspace.writesBlocked || runtime.busy;
   const episode = job.episodes.find((item) => item.ep_key === episodeId) ?? job.episodes[0];
   const subtitleKeys = job.episodes.filter((item) => item.can_commit_subtitle).map((item) => item.ep_key);
   const tailKeys = job.episodes.filter((item) => canWriteTail(job, item)).map((item) => item.ep_key);

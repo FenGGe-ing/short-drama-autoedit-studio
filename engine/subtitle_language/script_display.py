@@ -6,10 +6,11 @@ an edit point, a speaker turn, or evidence for a sound cue.
 from collections import defaultdict
 from copy import deepcopy
 from dataclasses import replace
+import math
 import re
 
 from local_evidence import clean
-from subtitle_quantities import quantities, repeated_call
+from subtitle_quantities import meaning_changed, quantities, repeated_call
 
 
 _NUMBER = re.compile(
@@ -81,7 +82,84 @@ def _bind(letters, marks, positions, observed, unplaced):
     return assigned
 
 
-def _typeset(utterance, bound, letters, glyphs, marks, locked, offset):
+def _records_by_line(report):
+    """A historical or partial report need not contain one ordered row per line."""
+    state = report.get('speech_evidence')
+    rows = state.get('lines') if isinstance(state, dict) else None
+    records = {}
+    if isinstance(rows, (list, tuple)):
+        for row in rows:
+            if isinstance(row, dict) and type(number := row.get('line')) is int:
+                records[number] = row if number not in records else None
+    return records
+
+
+def _retained_point(a, b, letters, marks, offset, positions, entries, record):
+    """Keep a complete, already retained ASR aside without creating a word clock."""
+    text = ''.join(letters[a:b])
+    if (not 1 <= b - a <= 2 or (a and a not in marks) or b not in marks or b not in positions
+            or not re.fullmatch(r'[\u3400-\u9fff]+', text) or meaning_changed('', text)
+            or (len(text) > 1 and repeated_call(text))):
+        return None
+    owner, anchor = positions[b]
+    u, _, cut, islands, _ = entries[owner]
+    words = u.characters
+    first = anchor - len(text)
+    following = words[anchor]
+    if (first < 0 or following.text != letters[b] or 'source_in_s' not in cut or not islands
+            or any(words[k].start != words[k].end or words[k].text != text[k - first]
+                   or words[k].index != following.index - (anchor - k)
+                   or words[k].script_pos != offset + a + k - first for k in range(first, anchor))):
+        return None
+    # Retained words keep the raw token positions before zero-length points
+    # were snapped to a neighbour. A script spelling correction isn't ASR.
+    spans = [s for s in record.get('spans') or () if isinstance(s, dict)
+             and s.get('source') == cut['path'] and isinstance(s.get('raw'), str)
+             and isinstance(s.get('words'), (list, tuple))
+             and s.get('source_seconds') == [u.start, u.end]
+             and len(s['words']) == len(words) == len(s['raw'])]
+    if len(spans) != 1 or spans[0]['raw'][first:anchor + 1] != text + following.text:
+        return None
+    origin = spans[0]['words']
+    if (origin[anchor] != [following.index, following.script_pos, following.start, following.end]
+            or any(not isinstance(w, (list, tuple)) or len(w) != 4 for w in origin[first:anchor])):
+        return None
+    points = [origin[k][2] for k in range(first, anchor)]
+    if (any(not isinstance(t, (float, int)) or not math.isfinite(t) for t in points)
+            or any(origin[k] != [words[k].index, words[k].script_pos, t, t]
+            for k, t in enumerate(points, first))
+            or points != sorted(points) or not 0 <= following.start - points[0] <= .24 + 1e-6
+            or points[-1] > following.start or points[0] < cut['source_in_s']
+            or not any(isinstance(g, dict) and g.get('reason') == 'recognized_without_duration' and g.get('text') == text
+                       and g.get('script_start') == offset + a and g.get('script_end') == offset + b
+                       and g.get('source_seconds') == points for g in record.get('gaps') or ())):
+        return None
+    attached = all(k + 1 in u.atomic_boundaries and words[k].start == following.start
+                   for k in range(first, anchor))
+    if attached:
+        if not any(start <= points[0] and end >= following.end for start, end in islands):
+            return None
+        # Repeated letters sharing one onset can be ASR echoes. Require a
+        # second, separated voice region within this retained response.
+        if (text[-1] == following.text and points[-1] == following.start
+                and not any(following.end < start < min(u.end, following.end + .6)
+                            for start, _ in islands)):
+            return None
+    else:
+        # A detached interjection may have been snapped left. Retain only
+        # a real isolated syllable between two timed words in this same span.
+        if (not first or len(text) != 1 or text not in '哎诶欸喂唉啊嗯哦嘿呀哟'
+                or first not in u.atomic_boundaries or words[first].start != words[first - 1].end
+                or words[first - 1].end <= words[first - 1].start
+                or not any(words[first - 1].end < start <= points[0] < end < following.start
+                           for start, end in islands)):
+            return None
+    return dict(line=u.line, source=cut['path'], text=text, raw_points_s=points, status='review',
+                anchor_text=following.text, anchor_index=following.index,
+                source_seconds=[following.start, following.end])
+
+
+def _typeset(utterance, bound, letters, glyphs, marks, locked, offset, heads=None):
     # Extra speech and its duration stay with the surrounding timed phrase.
     # Omitted letters share an observed interval, never an interpolated time.
     words = utterance.characters
@@ -90,7 +168,10 @@ def _typeset(utterance, bound, letters, glyphs, marks, locked, offset):
     previous = 0
     for j, i in enumerate(anchors):
         end = anchors[j + 1] if j + 1 < len(anchors) else len(words)
-        covered = words[previous:end]
+        # A restored point belongs to the *next* word. Leaving it with
+        # the previous word would stretch that word through a real pause.
+        stop = heads.get(end, end) if heads else end
+        covered = words[previous:stop]
         spans[i] = min(c.start for c in covered), max(c.end for c in covered)
         previous = end
     chars, display, breaks, ties = [], [], {}, []
@@ -111,6 +192,7 @@ def _typeset(utterance, bound, letters, glyphs, marks, locked, offset):
 def display_entries(entries, lines, script, report):
     """Use the original screenplay, without rewriting any retained speech evidence."""
     evidence = report['subtitle_evidence']
+    records = _records_by_line(report)
     result = list(entries)
     grouped = defaultdict(list)
     for i, (u, _, cut, _, _) in enumerate(entries):
@@ -133,6 +215,19 @@ def display_entries(entries, lines, script, report):
         observed = {c.script_pos - offset: c.text for i in indices for c in entries[i][0].characters
                     if c.script_pos is not None}
         bindings = _bind(letters, marks, positions, observed, missing)
+        heads = {}
+        record = records.get(number) or {}
+        if record.get('script_text') != original:
+            record = {}
+        for a, b in tuple(missing):
+            point = _retained_point(a, b, letters, marks, offset, positions, entries, record)
+            if point:
+                owner, word = positions[b]
+                heads.setdefault(owner, {})[word] = word - (b - a)
+                bindings[owner].extend((p, word) for p in range(a, b))
+                bindings[owner].sort()
+                missing.remove((a, b))
+                evidence.setdefault('display_points', []).append(point)
         for a, b in missing:
             text = ''.join(glyphs[a:b])
             if (not any(r['line'] == number and r.get('text') == text for r in evidence['unplaced'])
@@ -140,7 +235,7 @@ def display_entries(entries, lines, script, report):
                 evidence['unplaced'].append(dict(line=number, text=text, reason='no_clause_anchor'))
         for i, bound in bindings.items():
             u, window, cut, islands, cues = entries[i]
-            display = _typeset(u, bound, letters, glyphs, marks, locked, offset)
+            display = _typeset(u, bound, letters, glyphs, marks, locked, offset, heads.get(i))
             result[i] = display, window, cut, islands, cues
             before, after = ''.join(u.display_text), ''.join(display.display_text)
             if before != after:
@@ -150,7 +245,9 @@ def display_entries(entries, lines, script, report):
                 _record_differences(evidence, u, display, cut['path'], before, after, complete=not missing)
         # A short gap restored inside a spoken clause is still auditable, but
         # "no subtitle generated" would now be a misleading review marker.
-        for gap in report['speech_evidence']['lines'][number - 1].get('gaps', ()):
+        for gap in record.get('gaps') or ():
+            if not isinstance(gap, dict) or not {'script_start', 'script_end', 'text'} <= gap.keys():
+                continue
             a, b = gap['script_start'] - offset, gap['script_end'] - offset
             if any(left < b and right > a for left, right in missing):
                 continue
@@ -220,7 +317,13 @@ def _record_differences(evidence, u, display, source, before, after, *, complete
             reason='已按剧本显示，保留所选原声供复核'))
 
 
-def reading_margins(entries, display, fps, minimum):
+def starts_with_point(cue, point):
+    return (cue.get('line') == point['line'] and cue.get('source') == point['source']
+            and cue.get('source_seconds') and cue['source_seconds'][0] == point['source_seconds'][0]
+            and cue['text'].startswith(point['text'] + point['anchor_text']))
+
+
+def reading_margins(entries, display, fps, minimum, *, points=()):
     """Recover one or two frames lost to rounding without moving speech.
 
     Use unoccupied frames inside this cut first. Only a shared boundary
@@ -228,6 +331,19 @@ def reading_margins(entries, display, fps, minimum):
     """
     rows = [(cue, cut, i) for i, ((_, _, cut, _, _), group) in enumerate(zip(entries, display, strict=True))
             for cue in group]
+    # Let a retained point lead its word on screen only. The actual word
+    # interval, the origin of the cut and all editorial cues remain intact.
+    for point in points:
+        for index, (cue, cut, owner) in enumerate(rows):
+            if not starts_with_point(cue, point):
+                continue
+            lead = (round(cut['record_start_s'] * fps)
+                    + math.floor((point['raw_points_s'][0] - cut['source_in_s']) * fps + 1e-6))
+            previous = round(rows[index - 1][0]['end_s'] * fps) if index else 0
+            window_start = round(cut['record_start_s'] * fps) + entries[owner][1][0]
+            lead = max(lead, cue['speech_start_frame'] - 5, previous, window_start)
+            cue['start_s'] = min(cue['start_s'], lead / fps)
+            break
     for index, (cue, cut, owner) in enumerate(rows):
         start, end = (round(cue[key] * fps) for key in ('start_s', 'end_s'))
         need = minimum - (end - start)

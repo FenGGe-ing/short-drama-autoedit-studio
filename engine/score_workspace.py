@@ -58,13 +58,26 @@ def confirm_worker_launch(work):
             raise RuntimeError("配乐音效工作进程与已登记的任务不匹配。")
 
 
+def _read_snapshot(path):
+    """Bound contention with an atomic replace while holding the workspace lock."""
+    for delay in (0.005, 0.01, 0.02, 0.04, 0.08, None):
+        try:
+            return read(path)
+        except PermissionError as error:
+            code = getattr(error, "winerror", None)
+            if os.name != "nt" or delay is None or not (
+                    code in (5, 32, 33) or (code is None and error.errno == errno.EACCES)):
+                raise
+            time.sleep(delay)
+
+
 def _read_launch(root):
     try:
-        launch = read(root / ACTIVE_FILE)
+        launch = _read_snapshot(root / ACTIVE_FILE)
     except FileNotFoundError:
         return None
     if (not isinstance(launch, dict) or type(launch.get("pid")) is not int
-            or not isinstance(launch.get("process_token"), str)):
+            or not isinstance(launch.get("process_token"), str) or not launch["process_token"]):
         raise RuntimeError("配乐音效工作进程登记无效。")
     return launch
 
@@ -194,6 +207,7 @@ class ScoreWorkspace:
         default_root = self.app_dir / "数据" / "配乐音效任务"
         self.work_root = Path(default_root if work_root is None else work_root).resolve()
         self._worker = None
+        self.context_reader = None
 
     def _path(self, value):
         text = os.fspath(value).strip().strip('"').strip()
@@ -217,7 +231,7 @@ class ScoreWorkspace:
         worker = Path(__file__).with_name("score_workspace_worker.py")
         if not worker.is_file():
             raise RuntimeError("配乐音效工作组件缺失，请检查更新包是否已合入。")
-        return [str(python), "-X", "utf8", "-B", "-u", str(worker)], installation, resolve_home
+        return [str(python), "-E", "-s", "-X", "utf8", "-B", "-u", str(worker)], installation, resolve_home
 
     def _job_dir(self, job_id, *, registered=False):
         if not isinstance(job_id, str) or not JOB_ID.fullmatch(job_id):
@@ -229,18 +243,7 @@ class ScoreWorkspace:
 
     @staticmethod
     def _status(work):
-        # A worker can atomically replace the snapshot while a client opens it.
-        # Windows CRT opens may report only EACCES. Bound the wait under the workspace lock.
-        for delay in (0.005, 0.01, 0.02, 0.04, 0.08, None):
-            try:
-                status = read(work / "status.json")
-                break
-            except PermissionError as error:
-                code = getattr(error, "winerror", None)
-                if os.name != "nt" or delay is None or not (
-                        code in (5, 32, 33) or (code is None and error.errno == errno.EACCES)):
-                    raise
-                time.sleep(delay)
+        status = _read_snapshot(work / "status.json")
         if (not isinstance(status, dict) or status.get("job_id") != work.name
                 or not isinstance(status.get("state"), str) or status["state"] not in PENDING | TERMINAL):
             raise RuntimeError("配乐音效任务状态记录无效。")
@@ -303,7 +306,15 @@ class ScoreWorkspace:
         write(work / "status.json", status)
         return status
 
+    def _owned_active_job(self):
+        worker = self._worker
+        return worker[0] if worker is not None and worker[1].poll() is None else None
+
     def _active_job(self):
+        owned = self._owned_active_job()
+        if owned is not None:
+            # The process handle outlives a missing, damaged or locked registration.
+            return owned
         launch = _read_launch(self.work_root)
         if launch is None:
             return None
@@ -470,6 +481,7 @@ class ScoreWorkspace:
     def request(self, action, payload, installation, resolve_home):
         """Return the desktop bridge envelope for context, start, status or cancel."""
         active = None
+        checking = False
         try:
             if action == "overview":
                 action = "context"
@@ -480,11 +492,18 @@ class ScoreWorkspace:
             if action not in ("context", "start", "status", "cancel") or not isinstance(payload, dict):
                 raise ValueError("配乐音效操作参数无效。")
             discover = action == "status" and "job_id" not in payload
-            if discover and not self.work_root.exists():
-                return {"ok": True, "data": None, "busy": False, "active_job_id": None}
+            checking = True
+            if discover:
+                try:
+                    self.work_root.stat()
+                except FileNotFoundError:
+                    if self._owned_active_job() is None:
+                        return {"ok": True, "data": None, "busy": False, "active_job_id": None}
+                    raise
             self.work_root.mkdir(parents=True, exist_ok=True)
             with _workspace_lock(self.work_root):
                 active = self._active_job()
+                checking = False
                 if action in ("context", "start") and active is not None:
                     raise RuntimeError("请等待当前配乐音效任务结束。")
                 if action == "start":
@@ -494,8 +513,22 @@ class ScoreWorkspace:
                 elif action in ("status", "cancel"):
                     data = self._job_request(action, payload, active)
             if action == "context":
-                data = self._context(installation, resolve_home)
+                if self.context_reader is not None:
+                    _, component, home = self._command(installation, resolve_home)
+                    data = self.context_reader(component, home, payload.get("refresh") is True)
+                else:
+                    data = self._context(installation, resolve_home)
             response = {"ok": True, "data": data}
-        except (OSError, TypeError, ValueError, RuntimeError) as error:
+        except (OSError, TypeError, ValueError, RuntimeError, RecursionError) as error:
+            # _start can also fail to read logs *after* recording the worker.
+            if active is None and self._worker is not None:
+                try:
+                    active = self._owned_active_job()
+                except OSError:
+                    checking = True
+            if checking:
+                return {"ok": False, "busy": True, "status_unknown": True,
+                        "active_job_id": active.name if active else None,
+                        "error": f"暂时无法核实配乐音效任务，请检查任务目录并重试。{error}"}
             response = {"ok": False, "error": str(error)}
         return {**response, "busy": active is not None, "active_job_id": active.name if active else None}

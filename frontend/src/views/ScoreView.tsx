@@ -238,9 +238,10 @@ function ScoreRun({ workspace, sourceName, sourceMarks }: {
     ? workspace.includeSfx ? "开始配乐音效" : "开始配乐"
     : workspace.includeSfx ? "开始音效" : "开始任务";
   const activeJob = job?.state === "queued" || job?.state === "running";
+  const uncertain = workspace.statusIssue?.blocking;
   const items = job?.items ?? [];
   const counts = countItems(items);
-  const activeIndex = activeJob ? items.findIndex((item) => item.state === "running") : -1;
+  const activeIndex = activeJob && !uncertain ? items.findIndex((item) => item.state === "running") : -1;
   const activeItem = items[activeIndex];
   const stopRequested = activeJob && job.cancel_requested;
   const stopInProgress = activeJob && (stopping || stopRequested);
@@ -272,7 +273,7 @@ function ScoreRun({ workspace, sourceName, sourceMarks }: {
           <h2 id="score-run-title" className="text-[15px] font-semibold">配乐音效任务</h2>
           <div className="flex flex-wrap items-center gap-2">
             {activeJob && (
-              <Button size="sm" disabled={stopping || stopRequested} onClick={() => void workspace.cancel()}>
+              <Button size="sm" disabled={stopping || stopRequested || uncertain} onClick={() => void workspace.cancel()}>
                 {stopInProgress ? <Loader2 aria-hidden className="size-4 motion-safe:animate-spin" /> : <Square aria-hidden className="size-3.5" />}
                 {stopInProgress ? "正在停止" : "安全停止"}
               </Button>
@@ -280,7 +281,7 @@ function ScoreRun({ workspace, sourceName, sourceMarks }: {
             <Button size="sm" variant="primary" disabled={!canStart || busy || pending}
               onClick={() => void workspace.start()}>
               {busy ? <Loader2 aria-hidden className="size-4 motion-safe:animate-spin" /> : <Play aria-hidden className="size-4 fill-current" />}
-              {busy ? "任务进行中" : startLabel}
+              {uncertain ? "状态待确认" : busy ? "任务进行中" : startLabel}
             </Button>
           </div>
         </div>
@@ -291,7 +292,7 @@ function ScoreRun({ workspace, sourceName, sourceMarks }: {
           <div className="min-w-0 space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
             <div role="status" className="min-w-0 space-y-1.5">
               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[13px]">
-                <span className="font-medium">{activeJob ? "当前任务" : "上一次任务"}</span>
+                <span className="font-medium">{uncertain ? "上次读取的状态" : activeJob ? "当前任务" : "上一次任务"}</span>
                 <Badge dot tone={tone}>{stopInProgress ? "停止中" : stateLabel}</Badge>
                 {mode && <span className="text-[12px] text-[var(--text-muted)]">{mode}</span>}
                 {stage && <span className="font-medium">{stage}</span>}
@@ -310,7 +311,7 @@ function ScoreRun({ workspace, sourceName, sourceMarks }: {
             </div>
             {progress !== undefined && (
               <div role="group" aria-label="配乐音效任务进度">
-                <ProgressBar value={progress} active={activeJob} tone={progressTone} size="sm" />
+                <ProgressBar value={progress} active={activeJob && !uncertain} tone={progressTone} size="sm" />
               </div>
             )}
             {items.length > 0 ? <ScoreBatchResults items={items} counts={counts} job={job} sourceMarks={sourceMarks} /> : sourceName && job.source_timeline_id && (
@@ -340,7 +341,7 @@ export function ScoreView({ workspace, library }: { workspace: ScoreWorkspaceSta
   const { overview, knownTimelines, timelineIds, includeMusic, includeSfx, job, busy, pending, error, message } = workspace;
   const timelines = overview?.timelines ?? [];
   const current = timelines.find((timeline) => timeline.id === overview?.current_timeline);
-  const configLocked = busy || pending || runtime.busy;
+  const configLocked = busy || pending || runtime.busy || workspace.catalogReady === false;
   const projectId = overview?.project_id;
   const jobProjectId = job?.project_id;
   const sameProject = Boolean(projectId && projectId === jobProjectId);
@@ -381,7 +382,9 @@ export function ScoreView({ workspace, library }: { workspace: ScoreWorkspaceSta
       {error && (
         <div role="alert" data-selectable="true"
           className="rounded-[18px] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-4 py-3 text-[13px] text-[var(--text-primary)] [overflow-wrap:anywhere]">
-          {error}
+          {workspace.statusIssue?.blocking && "配乐音效状态待确认，已暂停新任务并自动重试。"}{error}
+          {workspace.statusIssue && <Button size="xs" className="ml-2" disabled={workspace.checking}
+            onClick={workspace.retryStatus}>{workspace.checking ? "正在核对…" : "重新核对"}</Button>}
         </div>
       )}
       <StudioGlassCard role="region" aria-labelledby="score-project-title" className="min-w-0 space-y-3 px-5 py-4">
@@ -395,7 +398,7 @@ export function ScoreView({ workspace, library }: { workspace: ScoreWorkspaceSta
               )}
             </div>
           </div>
-          <Button size="sm" disabled={configLocked} onClick={() => void workspace.refresh()}>
+          <Button size="sm" disabled={workspace.refreshLocked ?? configLocked} onClick={() => void workspace.refresh()}>
             <RefreshCw aria-hidden className="size-4" /> 刷新时间线
           </Button>
         </div>
@@ -414,7 +417,8 @@ export function ScoreView({ workspace, library }: { workspace: ScoreWorkspaceSta
             </>
           ) : (
             <p role="status" className="text-[13px] text-[var(--text-secondary)]">
-              {pending ? "正在读取达芬奇工程与时间线…" : overview?.project_id ? "当前工程没有时间线。" : "打开达芬奇工程后，刷新时间线。"}
+              {workspace.statusIssue?.blocking ? "核对任务状态后再读取时间线。" : pending ? "正在读取达芬奇工程与时间线…"
+                : overview?.project_id ? "当前工程没有时间线。" : "打开达芬奇工程后，刷新时间线。"}
             </p>
           )}
           {message && <p role="status" className="text-[12px] text-[var(--text-secondary)] [overflow-wrap:anywhere]">{message}</p>}

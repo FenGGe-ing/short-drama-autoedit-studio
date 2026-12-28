@@ -60,7 +60,7 @@ class WebView2SetupTests(unittest.TestCase):
         first, restart = self.launch.call_args_list
         self.assertEqual(first.args[0], [str(self.installer), '/silent', '/install'])
         self.assertEqual(first.kwargs['cwd'], str(self.installer.parent))
-        self.assertEqual(restart.args[0], [sys.executable, '-B', '-X', 'utf8', str(self.script), runtime.RESTART_FLAG])
+        self.assertEqual(restart.args[0], [sys.executable, '-I', '-B', '-X', 'utf8', str(self.script), runtime.RESTART_FLAG])
         self.assertEqual(restart.kwargs['cwd'], str(self.root))
         for c in (first, restart):
             self.assertFalse(c.kwargs['shell'])

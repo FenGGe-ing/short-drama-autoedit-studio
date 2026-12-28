@@ -18,6 +18,7 @@ from itertools import accumulate
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from .chinese_lexicon import tag_words
 from .linebreak_engine import _windows_icu, clean_subtitle_text, visual_char_len
 
 _WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -63,6 +64,10 @@ _EXCLUDED_NAMES = {"os", "vo", "bgm", "sfx", "旁白", "画外音", "众人", "�
 _TONE_MARKS = {"\u0300", "\u0301", "\u0304", "\u030c"}
 _CLAUSE_BOUNDARY = re.compile(r"[。！？!?，,；;：:…\r\n]+|\.{2,}")
 _SHORT_HAN_NAME = re.compile(r"[\u3400-\u9fff]{2,3}")
+_ADDRESS_TITLE = re.compile(
+    r"(?:副?总监|副?经理|董事长|总裁|主任|教授|老师|大夫|医生|警官|律师|师傅|先生|女士|小姐|厂长|院长|校长)"
+)
+_UNTRANSCRIBED_CALL = re.compile(r"([哈呵嘿哎唉哦啊哼嗯])\1{1,7}")
 _ORGANIZATION_NAME_SUFFIX = r"(?:集团|(?:有限)?公司|工作室|研究院|总部)"
 _ORGANIZATION_SUFFIX = re.compile(rf"(?:副?总裁|董事长|{_ORGANIZATION_NAME_SUFFIX})$")
 _REPORT_FOR_DUTY = re.compile(
@@ -520,8 +525,14 @@ def _review_clause(
     return phrase_start, phrase_end
 
 
+def _distinct_anchor(anchor: str, text: str, script: str) -> bool:
+    return len(set(anchor)) >= 3 and all(
+        value.find(anchor) == value.rfind(anchor) >= 0 for value in (text, script)
+    )
+
+
 class _AnchoredGap(NamedTuple):
-    clause: tuple[int, int]
+    clause: tuple[int, int] | None
     script_edge: int
     spoken_edge: int | None
     whole_line: bool
@@ -541,11 +552,6 @@ def _anchored_gaps(
     before, after = getattr(lines, "selection", (0, 0))
     joins = {before, len(roles) - after}
     gaps = {}
-
-    def distinct(anchor: str) -> bool:
-        return len(set(anchor)) >= 3 and all(
-            s.find(anchor) == s.rfind(anchor) >= 0 for s in (text, script)
-        )
 
     for i, (tag, a, _, c, d) in enumerate(ops):
         if tag != "insert" or not c or d >= len(script):
@@ -578,8 +584,26 @@ def _anchored_gaps(
             if (change in joins or not roles[change - 1] or not roles[change]
                     or roles[change - 1] == roles[change] or text[edge - 1] == text[edge]):
                 continue
-            if l + r >= 8 and distinct(first) and distinct(second):
+            if l + r >= 8 and _distinct_anchor(first, text, script) and _distinct_anchor(second, text, script):
                 gaps[i] = _AnchoredGap((start, end), rows[change], edge, False)
+        elif (row and row not in joins and rows[row] == c and d < rows[row + 1] and d in ends
+              and roles[row] and roles[row - 1] and roles[row] != roles[row - 1]
+              and _UNTRANSCRIBED_CALL.fullmatch(script[c:d])):
+            # A repeated laugh or call at the start of the reply was not transcribed.
+            # Project only the turn. Never insert the call or a standalone line.
+            l, r = min(10, c - rows[row - 1], left), min(10, rows[row + 1] - d, right)
+            if (min(l, r) >= 5 and l + r >= 12 and _distinct_anchor(script[c-l:c], text, script)
+                    and _distinct_anchor(script[d:d+r], text, script)):
+                gaps[i] = _AnchoredGap(None, c, a, False)
+        elif (4 <= d - c <= 18 and rows[row] < c < d < rows[row + 1] and roles[row]
+              and script[c:d] not in text and len(set(script[c:d])) >= 3
+              and bisect_left(ends, c) < bisect_right(ends, d)):
+            # Two recorded fragments of one person's line can straddle an edit.
+            # This is a review hint only, never a new speaker or new spoken words.
+            l, r = min(10, c - rows[row], left), min(10, rows[row + 1] - d, right)
+            if (min(l, r) >= 5 and l + r >= 12 and _distinct_anchor(script[c-l:c], text, script)
+                    and _distinct_anchor(script[d:d+r], text, script)):
+                gaps[i] = _AnchoredGap((c-l, d+r), c, None, False)
         elif (4 <= d - c <= 24 and 0 < row < len(roles) - 1
               and rows[row] == c and rows[row + 1] == d):
             # A single absent line sandwiched between two confirmed lines can
@@ -590,7 +614,8 @@ def _anchored_gaps(
                     or script.find(script[c:d]) != script.rfind(script[c:d])):
                 continue
             l, r = min(10, c - rows[row - 1], left), min(10, rows[row + 2] - d, right)
-            if min(l, r) >= 6 and l + r >= 14 and distinct(script[c-l:c]) and distinct(script[d:d+r]):
+            if (min(l, r) >= 6 and l + r >= 14 and _distinct_anchor(script[c-l:c], text, script)
+                    and _distinct_anchor(script[d:d+r], text, script)):
                 gaps[i] = _AnchoredGap((c, d), c, a if prev != following else None, True)
     return gaps
 
@@ -719,6 +744,8 @@ def _compare_dialogue(
             differences.append(difference)
         elif index in gaps:
             gap = gaps[index]
+            if gap.clause is None:
+                continue
             if gap.whole_line:
                 difference.update(missing_line=True, reason="剧本有一整行未在相邻字幕中找到，请试听核对")
             differences.extend(_cue_differences(difference, opcodes[index], gap.clause, script, cue_ends, cue_spans))
@@ -806,6 +833,100 @@ def _supported_replacement(original: str, script: str, ends: list[int], ops: Seq
     return all(len(context.findall(value)) == 1 for value in (script, original))
 
 
+def _word_after_omission(
+    heard: str, expected: str, following: str, script: str, names: set[str],
+) -> bool:
+    """Require independent evidence for a homophone on an otherwise unaligned edge."""
+    if not _same_spelling_sound(heard, expected):
+        return False
+    if any(ch.isdigit() or ch in _HAN_DIGITS or ch in _HAN_UNITS or ch in "不没别无未非我你他她它您"
+           for ch in heard + expected):
+        return False
+    spoken, written = heard + following, expected + following
+    if any(spoken.startswith(name) for name in names):
+        return False
+    title = _ADDRESS_TITLE.match(following)
+    if title and len(expected) == 1:
+        # A title alone does not identify its owner. Require a known surname
+        # or a second mention and reject a competing member of the cast.
+        surnames = {name[0] for name in names}
+        return (heard not in surnames and heard + title[0] not in script
+                and (expected in surnames or script.count(expected + title[0]) >= 2))
+    if any(written.startswith(name) for name in names):
+        return not any(_same_spelling_sound(spoken[:len(name)], name) and not written.startswith(name)
+                       for name in names if len(name) <= len(spoken))
+    if len(expected) != 1:
+        return False
+    original, replacement = tag_words(spoken), tag_words(written)
+    return bool(
+        replacement and replacement[0].tag == "n" and replacement[0].end >= 2
+        and original and original[0].end == 1 and original[0].tag not in {"nr", "m", "q"}
+    )
+
+
+def _terminal_particle(
+    original: str, script: str, ends: list[int], match: SequenceMatcher,
+) -> str | None:
+    """Resolve an excerpt's last syllable even if it matches an unrelated line much later."""
+    if original[-1] not in "呢呐哪":
+        return None
+    for a, c, size in match.get_matching_blocks():
+        edge = c + size
+        if (a + size != len(original) - 1 or size < 6 or edge + 1 >= len(script)
+                or edge + 1 not in ends or script[edge] not in "呐哪"):
+            continue
+        # The full clause (except its particle) must be spoken. Avoid
+        # reinterpreting a location question or changing question polarity.
+        p = bisect_right(ends, edge)
+        start = ends[p - 1] if p else 0
+        anchor = script[edge-min(size, 10):edge]
+        if (c <= start <= edge - 2 and script[edge - 1] not in "去到在是向往从回找选上"
+                and original[:-1].endswith(anchor) and _distinct_anchor(anchor, original, script)):
+            return script[edge]
+    return None
+
+
+def _edge_spelling(
+    original: str, script: str, ends: list[int], ops: Sequence[tuple], index: int,
+    lines: Sequence[str], hotwords: Sequence[str],
+) -> str | None:
+    """Split a replacement coalesced with a script-only passage, preserving all ASR offsets."""
+    _, a, b, c, d = ops[index]
+    size = b - a
+    if not 1 <= size <= 2 or d - c <= size:
+        return None
+    left, right = _adjacent_matches(ops, index)
+    heard = original[a:b]
+    if not (2 <= d - c - size <= 18 and left >= 5 and right >= 5):
+        return None
+    # The omitted words and the proposed word must belong to the same row.
+    rows = [0, *accumulate(len(clean_subtitle_text(line)) for line in lines)]
+    row = bisect_right(rows, c) - 1
+    if rows[-1] != len(script) or d >= rows[row + 1]:
+        return None
+    if c == rows[row]:
+        before, after = getattr(lines, "selection", (0, 0))
+        if (row in (before, len(lines) - after) or d - size not in ends
+                or not _UNTRANSCRIBED_CALL.fullmatch(script[c:d-size])):
+            return None
+        left = min(left, c - rows[row - 1])
+    else:
+        left = min(left, c - rows[row])
+    if left < 5:
+        return None
+    p = bisect_right(ends, d - size)
+    following = script[d:min(ends[p], d + right, d + 10)]
+    preceding = script[c-min(left, 10):c]
+    if (len(following) < 4 or not original.startswith(following, b) or not original.endswith(preceding, 0, a)
+            or not _distinct_anchor(following, original, script) or not _distinct_anchor(preceding, original, script)):
+        return None
+    expected = script[d-size:d]
+    names = {name for name in (*hotwords, *getattr(lines, "speakers", ())) if name and _SHORT_HAN_NAME.fullmatch(name)}
+    if _word_after_omission(heard, expected, following, script, names):
+        return expected
+    return None
+
+
 def workspace_dialogue(lines: Sequence[str], recognized: str, hotwords: Sequence[str]) -> tuple[str, list[int], bool]:
     """Project only supported, time-preserving spellings and aligned clause edges."""
     script, ends, _ = _script_reference(lines)
@@ -817,8 +938,14 @@ def workspace_dialogue(lines: Sequence[str], recognized: str, hotwords: Sequence
     chars = list(corrected)
     if match.ratio() >= .45:
         for i, (tag, a, b, c, d) in enumerate(ops):
-            if tag == "replace" and _supported_replacement(corrected, script, ends, ops, i):
+            if tag != "replace":
+                continue
+            if _supported_replacement(corrected, script, ends, ops, i):
                 chars[a:b] = script[c:d]
+            elif replacement := _edge_spelling(recognized, script, ends, ops, i, lines, hotwords):
+                chars[a:b] = replacement
+        if particle := _terminal_particle(recognized, script, ends, match):
+            chars[-1] = particle
     revised = "".join(chars)
     if revised != corrected:
         match = SequenceMatcher(None, revised, script, autojunk=False)

@@ -1,5 +1,4 @@
 """Run a portable editing job and publish progress and evidence."""
-import argparse
 from datetime import datetime
 import json
 import os
@@ -99,7 +98,9 @@ def profile_from_file(filename):
 
 
 def bundled_model_profile(installation):
-    for directory in (ROOT, installation):
+    # The component picker supports moving the offline engine away from the
+    # workbench. A stale profile next to the launcher must not shadow that choice.
+    for directory in dict.fromkeys((Path(installation), ROOT)):
         config = directory/'autoedit'/BUNDLED_MODEL_PROFILE
         if config.is_file():
             return profile_from_file(config)
@@ -136,8 +137,6 @@ def build_job(settings, home):
     media = Path(input_path(settings,'media_root','分集素材目录',directory=True))
     if home.is_relative_to(media):
         raise ValueError('任务输出请选择素材目录之外的位置。')
-    output = home / '成品'
-    output.mkdir(exist_ok=True)
     plan_only = settings.get('plan_only') is True
     mode = settings.get('analysis_mode','balanced')
     if mode not in ('balanced','thorough','ultra'):
@@ -156,6 +155,12 @@ def build_job(settings, home):
         raise ValueError('达芬奇安装目录需要包含 fusionscript.dll。')
 
     numbers = parse_episodes(settings.get('episode_selection',''))
+    bundled = None
+    if settings.get('model_api') is None and not settings.get('model_profile_file'):
+        from engine.bundled_readiness import checked_bundled_profile
+        bundled = checked_bundled_profile(installation)
+    output = home / '成品'
+    output.mkdir(exist_ok=True)
     episodes = collect_media(media,numbers)
     if all(item.get('media_error') for item in episodes):
         raise ValueError('没有匹配所选集数的源片。素材应按「第 N 集」目录或「N-场次-镜头」文件名排列。')
@@ -181,8 +186,8 @@ def build_job(settings, home):
     elif settings.get('model_profile_file'):
         job['model_profile_file'] = input_path(settings,'model_profile_file','实验模型配置')
         job['model_profile'] = profile_from_file(job['model_profile_file'])
-    elif profile := bundled_model_profile(installation):
-        job['model_profile'] = profile
+    elif bundled is not None:
+        job['model_profile'] = bundled
     if settings.get('picture_fixes_file'):
         job['picture_fixes']=[fix for fix in read_picture_fixes(input_path(settings,'picture_fixes_file','画面修正清单'))
                               if fix['episode'] in numbers]
@@ -308,6 +313,8 @@ def run_locked(settings,home,work,resume_native,resume,save,main):
 
 
 def cli():
+    import argparse
+
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--settings',required=True,type=Path)
     resume=parser.add_mutually_exclusive_group()

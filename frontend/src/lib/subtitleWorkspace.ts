@@ -1,4 +1,4 @@
-export type SubtitleAction = "overview" | "parse_script" | "start" | "poll" | "recent" |
+export type SubtitleAction = "overview" | "timeline_details" | "parse_script" | "start" | "poll" | "recent" |
   "commit" | "retry" | "cancel" | "cues" | "save_cue" | "adjust_tail" | "thumb";
 export type SubtitleMode = "subtitles" | "endframe" | "pipeline";
 export type WriteStage = "subtitle" | "endframe";
@@ -13,7 +13,8 @@ export interface SubtitleResponse {
 export interface Timeline {
   id: string;
   name: string;
-  fps: number;
+  fps: number | null;
+  details_loaded?: boolean;
   episode: number | null;
   kit_output: boolean;
   audio_tracks: { index: number; name: string; enabled: boolean; clip_count: number }[];
@@ -21,6 +22,7 @@ export interface Timeline {
 
 export interface WorkspaceOverview {
   project_id: string;
+  catalog_revision?: string;
   project_name: string;
   timelines: Timeline[];
   current_timeline: string | null;
@@ -28,6 +30,8 @@ export interface WorkspaceOverview {
   fallback: string | null;
   fallback_ready: boolean;
 }
+
+export type TimelineDetails = Pick<WorkspaceOverview, "project_id" | "timelines"> & { catalog_revision: string };
 
 export interface WorkspaceScript {
   id: string;

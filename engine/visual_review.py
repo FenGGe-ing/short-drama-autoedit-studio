@@ -97,7 +97,12 @@ def ask(request, name, text, schema, images, profile):
         content.append(dict(type='image_url', image_url=dict(url=uri)))
     payload = dict(messages=[dict(role='user', content=content)], **_settings(name, schema))
     result = request('/v1/chat/completions', payload)
-    if not model_answer.assess(result, model_policy.prepare_request(profile, payload))['reusable']:
+    check = model_answer.assess(result, model_policy.prepare_request(profile, payload))
+    if not check['reusable']:
+        if (name == 'camera_decision' and check['valid'] and not check['truncated']
+                and not check['at_token_limit'] and check['suspect_fields'] == ['note']
+                and check['field_limits'] == {'note': 1}):
+            raise ReviewNeeded('画面说明达到字数上限，可能没有写完，本次判断未采用。')
         raise ReviewNeeded('画面判断缺失、被拒绝或未完整返回。')
     return json.loads(result['choices'][0]['message']['content'])
 

@@ -1,5 +1,6 @@
 """Media probing, local speech timestamps and bounded visual choices for one episode."""
 from contextlib import contextmanager, ExitStack
+from contextvars import ContextVar
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import gc
@@ -24,6 +25,11 @@ if __package__:
 else:
     import local_inference, model_answer, model_policy, model_transport
     from model_api import is_api
+
+
+# A pooled server outlives the episode that opened it. Keep this label on
+# the caller only. It must never become part of a prompt, job or cache key.
+_request_episode = ContextVar("request_episode", default=None)
 
 
 def save(path, obj):
@@ -688,10 +694,18 @@ def task_model(job, work, cuda):
                 result = model_transport.request(profile, payload, Path(work))
             else:
                 if send is None:
-                    host = model_policy.host_profile(job) if cuda else profile
+                    host = model_policy.host_profile(job)
+                    if not cuda and host is not profile:
+                        # Only the managed host returned by host_profile is ours to place.
+                        # Keep custom profiles and the original request/cache key unchanged.
+                        host = dict(host, arguments=local_inference.cpu_arguments(host))
                     context=(pool.use(root,cuda,host,None) if pool else vision_session(root,work,cuda,profile=host))
                     send=stack.enter_context(context)
-                result=send(route,payload)
+                token = _request_episode.set(job.get("episode"))
+                try:
+                    result=send(route,payload)
+                finally:
+                    _request_episode.reset(token)
             check = model_answer.assess(result, payload)
             if check['truncated']:
                 raise ValueError('模型输出被截断，不能使用本次判断。')
@@ -702,7 +716,7 @@ def task_model(job, work, cuda):
         yield request
 
 
-def _local_timing(work, profile, data, result, check, elapsed):
+def _local_timing(work, profile, data, result, check, elapsed, *, host=None):
     name = model_policy.schema_name(data)
     options = data.get('chat_template_kwargs') or {}
     effort = options.get('reasoning_effort')
@@ -711,6 +725,11 @@ def _local_timing(work, profile, data, result, check, elapsed):
     entry = dict(schema=name if isinstance(name, str) and re.fullmatch('[a-zA-Z0-9_]{1,64}', name) else None,
                  seconds=round(elapsed, 3), usage=model_answer.metrics(result, 'usage'),
                  timings=model_answer.metrics(result, 'timings'), **check)
+    if host is not None:
+        entry.update(host, finished_at_ms=time.time_ns() // 1_000_000)
+        episode = _request_episode.get()
+        if type(episode) in (int, str) and re.fullmatch(r"[0-9]{1,6}", str(episode)):
+            entry["episode"] = str(episode)
     choices = result.get('choices') if isinstance(result, dict) else None
     if isinstance(choices, list) and choices and isinstance(choices[0], dict):
         message = choices[0].get('message')
@@ -925,6 +944,13 @@ def _vision_process(root, work, cuda, profile, cache_root, arguments):
             cache_root.mkdir(parents=True, exist_ok=True)
         managed = ["--offline","--host","127.0.0.1","--port",str(port),"--parallel","1"]
         args = [str(exe), "-m", str(model), "--mmproj", str(projection), *arguments, *managed]
+        host = None
+        if profile.get('_edit_local') or profile.get('_score_local'):
+            host = dict(host_id=uuid.uuid4().hex[:12], device="gpu" if cuda else "cpu",
+                        image_device="gpu" if cuda and "--no-mmproj-offload" not in arguments else "cpu")
+            for option, value in zip(arguments, arguments[1:]):
+                if option == "--moe-cache-mib" and re.fullmatch(r"[0-9]{1,6}", str(value)):
+                    host['expert_cache_mib'] = int(value)
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         endpoint=f"http://127.0.0.1:{port}"
         def request(route, data=None):
@@ -965,7 +991,7 @@ def _vision_process(root, work, cuda, profile, cache_root, arguments):
                     return json.load(res, object_pairs_hook=_unique_json_fields,
                                      parse_float=_finite_json_number, parse_constant=_finite_json_number)
 
-            if data and cuda and profile.get('_edit_local'):
+            if data and profile.get('_edit_local') and (cuda or profile.get('_host_cancel')):
                 try:
                     result = local_inference.request_with_progress(
                         receive, work=work, timeout=timeout, stop=stop,
@@ -978,7 +1004,7 @@ def _vision_process(root, work, cuda, profile, cache_root, arguments):
                 result = receive(timeout)
             if data is not None:
                 check = model_answer.assess(result, data)
-                _local_timing(work, profile, data, result, check, time.perf_counter() - start)
+                _local_timing(work, profile, data, result, check, time.perf_counter() - start, host=host)
                 if data.get('response_format') and not check['valid']:
                     if check['truncated']:
                         raise ValueError('本地模型输出被截断，不能使用本次判断。')
@@ -986,7 +1012,7 @@ def _vision_process(root, work, cuda, profile, cache_root, arguments):
                 if cache and check['reusable']:
                     _save_answer(cache, result)
             return result
-        watch_cancel = cuda and profile.get('_edit_local') and profile.get('_host_cancel')
+        watch_cancel = profile.get('_edit_local') and profile.get('_host_cancel')
         if watch_cancel:
             cancellation()
         with (work/"vision_backend.log").open("a",encoding="utf8") as log:
@@ -1080,7 +1106,15 @@ def _visual(job, rows, timeline_script, work, warnings, cuda, chosen, records):
                     if any(not any(a <= f < b for f, _ in samples) for a, b in zip(edges, edges[1:])):
                         raise review.ReviewNeeded('尚有未观察的源镜头。')
                 _verify_visual_source(original)
-                save(cache, review.receipt(cache, decision, details))
+                receipt = review.receipt(cache, decision, details)
+                try:
+                    save(cache, receipt)
+                except OSError:
+                    # The optional reuse layer is not a prerequisite for a valid
+                    # observation. Still verify source state before using it.
+                    _verify_visual_source(original)
+                    record['cache_write_failed'] = True
+                    warnings.append(record['source'] + ' 的画面缓存未能写入，本次采用已核实的判断。')
                 row['visual'], row['visual_details'] = decision, details
                 record.update(status='confirmed', details=details)
                 print("已分析画面 " + record['source'], flush=True)

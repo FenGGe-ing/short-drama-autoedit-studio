@@ -45,11 +45,15 @@ def _bundled(profile):
             == [(root / 'models' / _SHARD).resolve()])
 
 
+def bundled_local(job):
+    profile = job.get('model_profile')
+    return bool(not job.get('model_profile_file')
+                and not is_api(profile) and _bundled(profile))
+
+
 def local_scoring(job):
     """Only use the compact schemas with the portable offline scoring profile."""
-    profile = job.get('model_profile')
-    return bool(job.get('_score_workspace') and not job.get('model_profile_file')
-                and not is_api(profile) and _bundled(profile))
+    return bool(job.get('_score_workspace') and bundled_local(job))
 
 
 def host_profile(job):

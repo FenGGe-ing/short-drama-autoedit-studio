@@ -20,11 +20,11 @@ export async function flushScriptWrites() {
   while (writes.size) await Promise.all(writes.values());
 }
 
-type RecordState = { path: string; pending: boolean; error: string; parsed?: WorkspaceScript };
+type RecordState = { path: string; pending: boolean; error: string; parsed?: WorkspaceScript; retryRead?: boolean };
 const empty: RecordState = { path: "", pending: false, error: "" };
 
 export function useWorkspaceScript(scope: ScriptScope, context: { project_id: string | null } | null | undefined,
-  locked: boolean, parse?: (path: string) => Promise<WorkspaceScript>) {
+  locked: boolean, parse?: (path: string) => Promise<WorkspaceScript>, active = true) {
   const projectId = context?.project_id?.trim();
   const [entry, setEntry] = useState<RecordState>(empty);
   const [picking, setPicking] = useState(false);
@@ -37,22 +37,28 @@ export function useWorkspaceScript(scope: ScriptScope, context: { project_id: st
   const check = useCallback(async (value?: string) => {
     if (!projectId) return;
     const ticket = ++revision.current;
-    let path = value === undefined ? undefined : cleanScriptPath(value);
+    const requested = value === undefined ? undefined : cleanScriptPath(value);
     setPickerError("");
-    if (path && !validScriptPath(path)) {
+    if (requested && !validScriptPath(requested)) {
       setEntry({ path: value ?? "", pending: false, error: SCRIPT_FORMAT_ERROR });
       return;
     }
-    setEntry({ path: path ?? "", pending: true, error: "" });
+    // Keep the verified selection visible during a same-project recheck. Pending blocks submission.
+    setEntry(previous => requested === undefined || requested === previous.path
+      ? { ...previous, pending: true, error: "" }
+      : { path: requested, pending: true, error: "" });
+    const failed = (error: string) => setEntry(previous => requested === undefined
+      ? { ...previous, pending: false, error, retryRead: true }
+      : { path: requested, pending: false, error });
     try {
-      const response = await pathRequest(scope, projectId, path);
+      const response = await pathRequest(scope, projectId, requested);
       if (ticket !== revision.current) return;
       if (!response.ok || typeof response.path !== "string" || typeof response.exists !== "boolean" ||
-        (path !== undefined && !!path !== !!response.path)) {
-        setEntry({ path: path ?? "", pending: false, error: response.error || "无法确认剧本路径，请重试。" });
+        (requested !== undefined && !!requested !== !!response.path)) {
+        failed(response.error || "无法确认剧本路径，请重试。");
         return;
       }
-      path = response.path;
+      const path = response.path;
       if (!path) {
         setEntry(empty);
         return;
@@ -61,7 +67,10 @@ export function useWorkspaceScript(scope: ScriptScope, context: { project_id: st
         setEntry({ path, pending: false, error: "剧本不存在或暂时无法访问，请重新选择或清空路径。" });
         return;
       }
-      setEntry({ path, pending: !!parse, error: "" });
+      setEntry(previous => ({
+        path, pending: !!parse, error: "",
+        parsed: previous.path === path ? previous.parsed : undefined,
+      }));
       if (parse) {
         try {
           const parsed = await parse(path);
@@ -73,20 +82,21 @@ export function useWorkspaceScript(scope: ScriptScope, context: { project_id: st
         }
       }
     } catch {
-      if (ticket === revision.current) setEntry({ path: path ?? "", pending: false, error: "无法读写剧本路径，请检查工作台连接。" });
+      if (ticket === revision.current) failed("无法读写剧本路径，请检查工作台连接。");
     }
   }, [parse, projectId, scope]);
 
-  // A fresh Resolve overview also revalidates paths and episode matches within the same project.
+  const previousProject = useRef<string | undefined>(undefined);
   useLayoutEffect(() => {
     setPicking(false);
     setPickerError("");
-    if (projectId) void check();
-    else setEntry(empty);
+    if (previousProject.current !== projectId) setEntry(empty);
+    previousProject.current = projectId;
+    if (projectId && active) void check();
     return () => { ++revision.current; ++pickerSequence.current; };
-  }, [check, context, projectId]);
+  }, [check, context, projectId, active]);
 
-  const disabled = !projectId || locked || picking;
+  const disabled = !active || !projectId || locked || picking;
   const setPath = useCallback((value: string) => {
     if (!disabled) return check(value);
   }, [check, disabled]);
@@ -111,7 +121,7 @@ export function useWorkspaceScript(scope: ScriptScope, context: { project_id: st
   return {
     ...entry, setPath, pick, revision, disabled, error: pickerError || entry.error,
     blocked: picking || entry.pending || !!entry.error,
-    retry: () => { if (!disabled) return check(entry.path || undefined); },
+    retry: () => { if (!disabled) return check(entry.retryRead ? undefined : entry.path || undefined); },
   };
 }
 

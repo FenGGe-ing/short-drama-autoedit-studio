@@ -10,6 +10,22 @@ else:
     import model_policy
 
 
+def cpu_arguments(profile):
+    """Run a real CPU retry without changing the model, precision or token limits."""
+    arguments = iter(model_policy.placement_overrides(profile["arguments"]))
+    result = []
+    for arg in arguments:
+        name, sep, _ = arg.partition("=")
+        if name in {"--gpu-layers", "-ngl", "--n-gpu-layers", "--moe-cache-mib", "--device", "-dev",
+                    "--moe-cache-cpu-share"}:
+            if not sep:
+                next(arguments, None)
+        elif name not in {"--mmproj-offload", "--no-mmproj-offload", "--kv-offload", "--no-kv-offload"}:
+            result.append(arg)
+    return [*result, "--device", "none", "--gpu-layers", "0", "--moe-cache-mib", "0",
+            "--no-mmproj-offload", "--no-kv-offload"]
+
+
 def edit_arguments(profile, memory, *, previous=None):
     """Only change tensor residency. Never shorten the input, the context or the answer."""
     args = model_policy.placement_overrides(profile['arguments'])
@@ -17,10 +33,18 @@ def edit_arguments(profile, memory, *, previous=None):
     limit = int(args[index])
     # 32K Q8 with the GPU projector used ~3540 MiB before the expert cache
     # on the 8 GiB card. Leave space for Resolve. In full image replays a
-    # 256 MiB cache made decoding ~3x slower. Keep the original projector
-    # device and do not fall below 512 MiB unless already configured lower.
+    # 256 MiB cache made decoding ~3x slower. Keep at least 512 MiB unless
+    # the supplied limit is lower.
     free = memory[0] if memory else None
     cpu_images = '--no-mmproj-offload' in args
+    # Even the 512 MiB host uses ~4060 MiB with the 32K vision projector.
+    # Move only image encoding if it cannot fit. Measurements on the 8 GiB
+    # card put this at ~3063 MiB, with the same pixels and generation limits.
+    if (profile.get('_edit_local') and profile.get('_analysis_mode') == 'thorough'
+            and free is not None and free < 4060 and not cpu_images
+            and '--mmproj-offload' not in args):
+        args.append('--no-mmproj-offload')
+        cpu_images = True
     size = limit if free is None else next(value for threshold, value in (
         (5850, 1536), (5150, 1024), (4660, 768), (0, 512)
     ) if free >= threshold)

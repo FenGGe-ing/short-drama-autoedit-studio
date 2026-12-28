@@ -14,17 +14,27 @@ import subprocess
 import sys
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from functools import lru_cache
 from pathlib import Path
 
-try:
-    import numpy as np
-except ImportError:  # pragma: no cover
-    np = None
 
-try:
-    from scipy import signal as scipy_signal
-except ImportError:  # pragma: no cover
-    scipy_signal = None
+@lru_cache(maxsize=1)
+def _numpy():
+    # The directory and the script parser only need text width.
+    try:
+        import numpy as np
+        return np
+    except ImportError:  # pragma: no cover
+        return None
+
+
+@lru_cache(maxsize=1)
+def _signal():
+    try:
+        from scipy import signal
+        return signal
+    except ImportError:  # pragma: no cover
+        return None
 
 
 PUNCT_RE = re.compile(
@@ -109,6 +119,7 @@ def percentile(vals, q):
     """Compute percentile (0..100) using numpy if available, else pure stdlib."""
     if not vals:
         return -60.0
+    np = _numpy()
     if np is not None:
         return float(np.percentile(vals, q))
     s = sorted(vals)
@@ -160,6 +171,7 @@ def _pcm_to_10ms_db(samples_f32, sr=16000, step_ms=10):
     if n == 0:
         return []
     n_bins = max(1, (n + win - 1) // win)
+    np = _numpy()
     if np is not None:
         pad = n_bins * win - n
         arr = np.pad(samples_f32, (0, pad)) if pad > 0 else samples_f32
@@ -188,6 +200,7 @@ def _decode_pcm_ffmpeg(ffmpeg_bin, file_path, af_filter=None):
         raise RuntimeError(f"ffmpeg failed for {file_path}: {err}")
     raw = res.stdout
     usable = len(raw) - (len(raw) % 2)
+    np = _numpy()
     if np is not None:
         arr = np.frombuffer(raw[:usable], dtype=np.int16).astype(np.float32) / 32768.0
         return arr
@@ -220,6 +233,8 @@ def extract_one_media(ffmpeg_bin, item):
     samples = _decode_pcm_ffmpeg(ffmpeg_bin, file_path)
     full_db = _pcm_to_10ms_db(samples, sr=16000, step_ms=10)
 
+    np = _numpy()
+    scipy_signal = _signal() if np is not None else None
     if np is not None and scipy_signal is not None:
         sos = scipy_signal.butter(4, [250.0, 3500.0], btype="bandpass", fs=16000, output="sos")
         sp_samples = scipy_signal.sosfilt(sos, samples).astype(np.float32)

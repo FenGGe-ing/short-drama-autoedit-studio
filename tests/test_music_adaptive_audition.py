@@ -27,6 +27,32 @@ def window(kind='argument'):
 
 
 class AdaptiveAuditionTests(unittest.TestCase):
+    def test_vocal_model_reused_without_retaining_the_cpu_arena(self):
+        runtime = Mock()
+        options = runtime.SessionOptions.return_value
+        session = runtime.InferenceSession.return_value
+        session.get_providers.return_value = ['CPUExecutionProvider']
+        inp = Mock(shape=[1, 4, 2048, 256])
+        inp.name = 'input'
+        session.get_inputs.return_value = [inp]
+        self.addCleanup(music_vocal._session.cache_clear)
+        with TemporaryDirectory() as tmp, patch.dict(sys.modules, onnxruntime=runtime):
+            path = Path(tmp)/'test.onnx'
+            first = music_vocal._session(path, 'version-one')
+            second = music_vocal._session(path, 'version-one')
+            self.assertIs(first, second)
+            runtime.InferenceSession.assert_called_once_with(str(path), sess_options=options,
+                                                            providers=['CPUExecutionProvider'])
+            self.assertIs(options.enable_cpu_mem_arena, False)
+            self.assertEqual(options.inter_op_num_threads, 1)
+            self.assertEqual(options.intra_op_num_threads, min(4, music_vocal.os.cpu_count() or 1))
+            self.assertEqual(dict(c.args for c in options.add_session_config_entry.call_args_list),
+                             {'session.intra_op.allow_spinning': '0', 'session.inter_op.allow_spinning': '0'})
+            self.assertEqual(first[2].sr, 44100)
+            self.assertEqual(first[2].frames, 256)
+            music_vocal._session(path, 'version-two')
+            self.assertEqual(runtime.InferenceSession.call_count, 2)
+
     def choose(self,mode,scores,*,explicit=False,fail_first=False,count=130,external=True):
         pool=[candidate(i) for i in range(count)]
         pool[0]['explicit']=explicit

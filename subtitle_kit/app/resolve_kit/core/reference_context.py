@@ -23,6 +23,7 @@ class ScriptLines(list[str]):
         self.following: ScriptLines | None = None
         self.selection = (0, 0)
         self.resolved: ScriptLines | None = None
+        self.same_line_commas: set[int] = set()
 
     def selected(self, before: int, after: int) -> ScriptLines:
         """Persist only two line counts. The job's immutable snapshot owns the words."""
@@ -151,19 +152,22 @@ def _project_edges(
     lines: ScriptLines, revised: str, breaks: Sequence[int],
 ) -> tuple[set[int], set[int]]:
     """Separate turn changes and terminal punctuation from ordinary clause breaks."""
-    speakers, strong = set(), set()
+    speakers, strong, commas = set(), set(), set()
     script, clauses, _ = _script_reference(lines)
     offset = 0
     for i, line in enumerate(lines):
         if i and lines.speakers[i - 1] and lines.speakers[i] and lines.speakers[i - 1] != lines.speakers[i]:
             speakers.add(offset)
-        start = 0
+        line_start, start = offset, 0
         for mark in _CLAUSE_BOUNDARY.finditer(line):
             offset += len(clean_subtitle_text(line[start:mark.start()]))
             if re.search(r"[。！？!?；;…]|\.\.", mark[0]):
                 strong.add(offset)
+            elif lines.speakers[i] and offset > line_start and mark[0] in {",", "，"}:
+                commas.add(offset)
             start = mark.end()
         offset += len(clean_subtitle_text(line[start:]))
+        commas.discard(offset)
     projected, sentences = set(), set()
     alignment = SequenceMatcher(None, revised, script, autojunk=False)
     for gap in _anchored_gaps(lines, revised, script, clauses, alignment.get_opcodes()).values():
@@ -182,6 +186,8 @@ def _project_edges(
                 projected.add(edge)
             if edge - a + b in strong:
                 sentences.add(edge)
+            elif edge - a + b in commas:
+                lines.same_line_commas.add(edge)
         # The legacy projector needs two letters on either side. A one-character
         # response at a cut is safe only when the complete clause and its partner
         # share one long, unique match. Never split off a trailing syllable.

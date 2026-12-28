@@ -14,6 +14,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 import build_portable as bp
 import build_release as br
+import wuc_build
 from engine import virtual_library_store as store
 from engine.virtual_library import VirtualLibrary
 from engine.virtual_library_exchange import import_data
@@ -206,13 +207,15 @@ def stage_public(dest, media, exchange, vc_kit, *, runtime_cache=None):
         dest.mkdir(parents=True,exist_ok=False)
     require(dest.is_dir() and dest not in (br.BASELINE.resolve(), br.SOURCE.resolve()), '请选择新建隔离目录')
     files, checks, models = public_plan(media, exchange, vc_kit, dest.parent)
+    wuc_build.add_bridge(files)
+    checks[wuc_build.OUTPUT.as_posix()] = br.info(files[wuc_build.OUTPUT])
     launcher = bp.compile_launcher(dest, bp.ICON.resolve())
     checked = {}
     for k, content in files.items():
         target = dest / k
         require(not k.anchor and '..' not in k.parts and target.resolve().is_relative_to(dest), '便携文件路径越界')
         key = k.as_posix()
-        prior = (runtime_cache or {}).get(key)
+        prior = None if k == wuc_build.OUTPUT else (runtime_cache or {}).get(key)
         if prior and target.is_file() and prior['bytes']==target.stat().st_size:
             require(k.parts[0] in ('runtime','autoedit','LICENSES'), '缓存必须为运行组件')
             metadata = prior

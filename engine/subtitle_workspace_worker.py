@@ -2,7 +2,7 @@
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import msvcrt
 import os
@@ -13,6 +13,7 @@ import traceback
 
 from subtitle_workspace import RESPONSE_PREFIX
 from shared_tail import _root_tail_id, _tail_uid, _verify_tail_aliases
+from timeline_catalog import TimelineCatalog
 
 
 @contextmanager
@@ -86,11 +87,21 @@ def _write_review_markers(timeline, cues, selection):
     return receipt["marker_count"]
 
 
+def _directory(bridge, catalog, refresh=False):
+    with bridge.project_scope() as (_, project, _):
+        result = catalog.overview(project, refresh=refresh)
+        if bridge.current_project_id() != result["project_id"]:
+            catalog.clear()
+            raise ValueError("读取期间达芬奇工程已切换，请刷新时间线。")
+        return result
+
+
 class WorkspaceActions:
-    def __init__(self, kit, native_access, bundled_tail):
+    def __init__(self, kit, native_access, bundled_tail, catalog=None):
         self.kit = kit
         self.native_access = native_access
         self.bundled_tail = bundled_tail
+        self.catalog = catalog
 
     @property
     def busy(self):
@@ -101,15 +112,21 @@ class WorkspaceActions:
         if self.busy:
             raise RuntimeError("请等待当前字幕尾帧任务结束。")
 
-    def _overview(self):
+    def _overview(self, p, *, score=False):
         self._require_idle()
         with self.native_access():
-            current = self.kit.list_timelines()
-            with self.kit.bridge.project_scope(current["project_id"]) as (_, project, _):
-                timeline = project.GetCurrentTimeline()
-                current["current_timeline"] = str(timeline.GetUniqueId()) if timeline else None
-            presets = self.kit.list_presets()
+            presets = {} if score else self.kit.list_presets()
+            current = _directory(self.kit.bridge, self.catalog, p.get("refresh") is True)
         return {**current, **presets}
+
+    def _details(self, p):
+        if not p.get("project_id") or not p.get("catalog_revision"):
+            raise ValueError("请先刷新时间线再读取对白轨道。")
+        with self.kit.bridge.project_scope(p["project_id"]) as (app, project, _):
+            result = self.catalog.selection(project, p, display=True, app=app)
+            if self.kit.bridge.current_project_id() != p["project_id"]:
+                raise ValueError("读取轨道时达芬奇工程已切换，请刷新时间线。")
+            return result
 
     def _parse(self, path):
         source = Path(str(path or "").strip().strip('"')).expanduser()
@@ -155,16 +172,19 @@ class WorkspaceActions:
         selected = p.get("timelines")
         if not isinstance(selected, list) or not 1 <= len(selected) <= 250:
             raise ValueError("请选择要制作的时间线。")
-        with self.kit.bridge.project_scope(p.get("project_id")) as (_, _, pool):
-            timeline_set = self.kit.list_timelines()
+        track = p.get("dialogue_track") or 0
+        if type(track) is not int or track < 0:
+            raise ValueError("请选择有效的对白音轨。")
+        with self.kit.bridge.project_scope(p.get("project_id")) as (app, project, pool):
+            if self.catalog is not None:
+                timeline_set = self.catalog.selection(project, p, audio=kind != "endframe" and bool(track), app=app)
+            else:
+                timeline_set = self.kit.list_timelines()
             available = {row["id"]: row for row in timeline_set["timelines"]}
             if not p.get("project_id") or timeline_set["project_id"] != p["project_id"]:
                 raise ValueError("达芬奇工程已切换，请刷新时间线。")
             if any(identity not in available for identity in selected):
                 raise ValueError("所选时间线已变化，请刷新后重选。")
-            track = p.get("dialogue_track") or 0
-            if type(track) is not int or track < 0:
-                raise ValueError("请选择有效的对白音轨。")
             if kind != "endframe" and track and any(not any(
                 row["index"] == track and row["enabled"] and row["clip_count"] > 0
                 for row in available[identity]["audio_tracks"]
@@ -181,6 +201,9 @@ class WorkspaceActions:
                 "commit_mode": "auto_clean" if p.get("auto_write") else "review",
                 "overwrite_policy": "archive_owned",
             }
+            if self.catalog is not None:
+                payload.update(project_id=p["project_id"], catalog_revision=timeline_set["catalog_revision"],
+                               timeline_names={key: available[key]["name"] for key in selected})
             if kind != "endframe":
                 payload.update(
                     dialogue_tracks=[track] if track else [],
@@ -198,17 +221,26 @@ class WorkspaceActions:
                             raise ValueError(f"第 {key} 集没有读到对白，请核对剧本或明确选择「仅听写」。")
                     payload["script_mapping"] = {identity: matched[identity] for identity in selected}
             if kind != "subtitles":
+                if self.catalog is not None and self.kit.bridge.current_project_id() != p["project_id"]:
+                    raise ValueError("导入尾帧前达芬奇工程已切换，请刷新时间线。")
                 payload["overlay_media_pool_id"] = self._tail_media(pool, p.get("tail"))
             return self.kit.submit(kind, payload)
 
     def execute(self, action, p):
-        if action == "overview":
-            return self._overview()
-        if action in {"parse_script", "start", "adjust_tail"}:
+        if action in {"overview", "score_context"}:
+            return self._overview(p, score=action == "score_context")
+        if action in {"parse_script", "timeline_details", "start", "adjust_tail"}:
             self._require_idle()
             with self.native_access():
+                if action == "timeline_details":
+                    return self._details(p)
                 if action == "parse_script":
-                    return self._parse(p.get("path"))
+                    result = self._parse(p.get("path"))
+                    if p.get("project_id") and (self.kit.bridge.current_project_id() != p["project_id"]
+                            or self.catalog.project_id != p["project_id"]
+                            or p.get("catalog_revision") not in (None, self.catalog.revision)):
+                        raise ValueError("读取剧本时工程或时间线已变化，请刷新时间线。")
+                    return result
                 if action == "start":
                     return self._submit(p)
                 return self.kit.adjust_endframe(p["job_id"], p["episode"], p["offset"])
@@ -242,9 +274,9 @@ class WorkspaceActions:
         raise ValueError("未知的字幕尾帧操作。")
 
 
-def _make_service(args):
+def _configure(args):
     paths = (args.kit, Path(__file__).parent)
-    sys.path[:0] = [str(path) for path in paths]
+    sys.path[:0] = [str(path) for path in paths if str(path) not in sys.path]
     os.environ.update({
         "RESOLVE_KIT_DATA_DIR": str(args.data),
         "RESOLVE_KIT_MODELS_DIR": str(args.component / "autoedit/asr/models"),
@@ -252,11 +284,27 @@ def _make_service(args):
         "HF_HUB_OFFLINE": "1",
         "TRANSFORMERS_OFFLINE": "1",
     })
-    from native_export import resolve_lock
     from resolve_kit.config import AppConfig
+    resolve_home = Path(args.resolve_home)
+    if resolve_home.is_file():
+        resolve_home = resolve_home.parent
+    dll = resolve_home / "fusionscript.dll"
+    return AppConfig(
+        resolve_script_lib=str(dll) if args.resolve_home and dll.is_file() else "",
+        ffmpeg_path=str(args.component / "runtime/ffmpeg.exe"),
+        vocal_sep_model=str(args.component / "autoedit/models/music-vocals.onnx"),
+        model_idle_unload_sec=30,
+    )
+
+
+def _make_service(args, *, cfg=None, catalog=None):
+    cfg = cfg or _configure(args)
+    from native_export import resolve_lock
+    from resolve_kit.core.resolve_bridge import guess_episode_number
     from resolve_kit.core.pipeline_subtitles import SubtitlePipeline
     from resolve_kit.service import KitService
 
+    catalog = catalog or TimelineCatalog(guess_episode_number)
     gate = threading.RLock()
 
     @contextmanager
@@ -265,6 +313,16 @@ def _make_service(args):
             yield
 
     class IntegratedKit(KitService):
+        def _script_timelines(self):
+            return _directory(self.bridge, catalog)["timelines"]
+
+        def _submission_timelines(self, payload):
+            with self.bridge.project_scope(payload.get("project_id")) as (_, project, _):
+                result = catalog.selection(project, payload)
+                if self.bridge.current_project_id() != result["project_id"]:
+                    raise ValueError("创建任务前达芬奇工程已切换，请刷新时间线。")
+                return result
+
         def _run(self, job_id, selected, task, cancel, llm, force, conflict, continue_endframe, stage):
             try:
                 with native_access():
@@ -281,20 +339,10 @@ def _make_service(args):
         use_workspace_script = True
         review_marker_writer = staticmethod(_write_review_markers)
 
-    resolve_home = Path(args.resolve_home)
-    if resolve_home.is_file():
-        resolve_home = resolve_home.parent
-    dll = resolve_home / "fusionscript.dll"
-    cfg = AppConfig(
-        resolve_script_lib=str(dll) if args.resolve_home and dll.is_file() else "",
-        ffmpeg_path=str(args.component / "runtime/ffmpeg.exe"),
-        vocal_sep_model=str(args.component / "autoedit/models/music-vocals.onnx"),
-        model_idle_unload_sec=30,
-    )
     kit = IntegratedKit(cfg, data_dir=args.data)
     kit.subtitles = WorkspaceSubtitlePipeline(kit.bridge, cfg, kit.models)
     tail = args.application / "engine/resolve_components/assets/bundled/tail_template.mov"
-    return WorkspaceActions(kit, native_access, tail)
+    return WorkspaceActions(kit, native_access, tail, catalog)
 
 
 def main():
@@ -304,21 +352,38 @@ def main():
     parser.add_argument("--resolve-home", default="")
     args = parser.parse_args()
     channel, sys.stdout = sys.stdout, sys.stderr
-    with _store_lock(args.data):
-        workspace = _make_service(args)
-        try:
-            for line in sys.stdin:
-                request = json.loads(line)
-                result = {"id": request["id"]}
-                try:
-                    result.update(ok=True, data=workspace.execute(request["action"], request["payload"]))
-                except Exception as error:
-                    traceback.print_exc()
-                    result.update(ok=False, error=str(error))
-                result["busy"] = workspace.busy
-                print(RESPONSE_PREFIX + json.dumps(result, ensure_ascii=False), file=channel, flush=True)
-        finally:
-            workspace.kit.close()
+    cfg = _configure(args)
+    from native_export import resolve_lock
+    from resolve_kit.core.resolve_bridge import ResolveBridge, guess_episode_number
+
+    catalog = TimelineCatalog(guess_episode_number)
+    workspace = directory_bridge = None
+    with ExitStack() as stack:
+        for line in sys.stdin:
+            request = json.loads(line)
+            result = {"id": request["id"]}
+            try:
+                action, payload = request["action"], request["payload"]
+                if workspace is None and action == "score_context":
+                    # Score-only sessions neither open the subtitle database nor hold its store lock.
+                    directory_bridge = directory_bridge or ResolveBridge(cfg)
+                    with resolve_lock():
+                        data = _directory(directory_bridge, catalog, payload.get("refresh") is True)
+                else:
+                    if workspace is None:
+                        with ExitStack() as opening:
+                            opening.enter_context(_store_lock(args.data))
+                            workspace = _make_service(args, cfg=cfg, catalog=catalog)
+                            opening.callback(workspace.kit.close)
+                            stack.enter_context(opening.pop_all())
+                            directory_bridge = None
+                    data = workspace.execute(action, payload)
+                result.update(ok=True, data=data)
+            except Exception as error:
+                traceback.print_exc()
+                result.update(ok=False, error=str(error))
+            result["busy"] = bool(workspace and workspace.busy)
+            print(RESPONSE_PREFIX + json.dumps(result, ensure_ascii=False), file=channel, flush=True)
 
 
 if __name__ == "__main__":

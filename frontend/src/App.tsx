@@ -23,12 +23,12 @@ import { ScoreView } from "@/views/ScoreView";
 import { SubtitleTailDock, SubtitleTailView } from "@/views/SubtitleTailView";
 
 function WorkspaceShell() {
-  const { ready, activeView, isMaximized, runtime } = useAppStore();
+  const { ready, bootError, retryBoot, activeView, isMaximized, runtime, activity } = useAppStore();
   const isFullHeightView = activeView === "progress";
   const isSubtitleTail = activeView === "subtitle-tail";
   const isScore = activeView === "score";
-  const subtitles = useSubtitleWorkspace(ready && isSubtitleTail && !runtime.busy);
-  const score = useScoreWorkspace(isScore, subtitles.busy);
+  const subtitles = useSubtitleWorkspace(ready && isSubtitleTail && !runtime.busy && activity.score === "idle");
+  const score = useScoreWorkspace(isScore);
   const library = useVirtualLibrary(ready, activeView, runtime.busy || score.busy || score.pending || subtitles.busy);
 
   useLayoutEffect(() => {
@@ -53,6 +53,21 @@ function WorkspaceShell() {
             {/* Interactive Chrome & Workspace Layers */}
             <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
               <TitleBar scoreBusy={score.busy} />
+              {bootError && (
+                <div role="alert" className="flex flex-wrap items-center justify-center gap-2 bg-[var(--status-danger-bg)] px-4 py-2 text-[13px]">
+                  {bootError}
+                  <button type="button" className="font-medium underline" onClick={retryBoot}>重新连接</button>
+                </div>
+              )}
+              {ready && score.statusIssue?.blocking && !isScore && (
+                <div role="alert" className="flex items-center gap-3 bg-[var(--surface-subtle)] px-5 py-2 text-[13px]">
+                  <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                    配乐音效状态待确认，已暂停新任务并自动重试。{score.statusIssue.message}
+                  </span>
+                  <button type="button" className="shrink-0 font-medium underline" disabled={score.checking}
+                    onClick={score.retryStatus}>{score.checking ? "正在核对…" : "重新核对"}</button>
+                </div>
+              )}
 
               <div className="flex min-h-0 flex-1 overflow-hidden">
                 <Sidebar />

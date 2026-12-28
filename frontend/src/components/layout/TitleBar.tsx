@@ -57,6 +57,8 @@ export function TitleBar({ scoreBusy }: { scoreBusy: boolean }) {
     theme,
     toggleTheme,
     runtime,
+    ready,
+    activity,
     isMaximized,
     loadExistingTask,
     minimizeWindow,
@@ -124,7 +126,7 @@ export function TitleBar({ scoreBusy }: { scoreBusy: boolean }) {
                 <Button
                   variant="glass"
                   size="xs"
-                  disabled={runtime.busy || scoreBusy}
+                  disabled={!ready || activity.blocked || runtime.busy || scoreBusy}
                   onClick={loadExistingTask}
                   className="gap-1.5 px-3 disabled:pointer-events-none"
                 >
@@ -134,7 +136,7 @@ export function TitleBar({ scoreBusy }: { scoreBusy: boolean }) {
               </span>
             </TooltipTrigger>
             <TooltipContent>
-              {runtime.busy || scoreBusy ? "任务运行期间无法载入其他任务" : "载入已有 status.json 的历史任务目录"}
+              {activity.notice || (runtime.busy || scoreBusy || activity.subtitle === "running" ? "任务运行期间无法载入其他任务" : "载入已有 status.json 的历史任务目录")}
             </TooltipContent>
           </Tooltip>
 

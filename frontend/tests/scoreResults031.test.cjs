@@ -55,6 +55,17 @@ function score(state, states, job = {}, workspace = {}, library = { enabled: fal
   } });
 }
 
+test("uncertain registration offers retry without claiming a task is running", () => {
+  const workspace = { job:null, busy:true, statusIssue:{blocking:true}, error:"登记暂不可读" };
+  const text = score("failed", [], {}, workspace);
+  assert.match(text, /状态待确认.*登记暂不可读.*重新核对/);
+  assert.doesNotMatch(text, /任务进行中/);
+  assert.match(score("failed", [], {}, {...workspace,checking:true}), /正在核对…/);
+  const last = score("running", ["running"], {}, { busy:true, statusIssue:workspace.statusIssue, error:workspace.error });
+  assert.match(last, /上次读取的状态/);
+  assert.doesNotMatch(last, /正在处理第|当前任务|任务进行中/);
+});
+
 test("new edits and standalone scoring describe the same flexible music and design sound policy", () => {
   const edit = render(NewJobView, { library: { enabled: false } });
   const standalone = score("completed", ["completed"]);

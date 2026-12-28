@@ -885,6 +885,21 @@ def _display_changes(entries, display, cached, lines, texts, script, terms, fps,
 
 def finalize_display_cues(cues, report):
     """Apply verified display edits once, after all consumers of the selected speech have run."""
+    result = _apply_display_edits(cues, report)
+    # Margins, bridge edits and delayed display transactions can all move
+    # a cue. Report its committed start, not a provisional frame number.
+    points = report.get('subtitle_evidence', {}).get('display_points')
+    if points:
+        from subtitle_language.script_display import starts_with_point
+        for point in points:
+            point.pop('display_start_s', None)
+            matches = [c for c in result if starts_with_point(c, point)]
+            if len(matches) == 1:
+                point['display_start_s'] = matches[0]['start_s']
+    return result
+
+
+def _apply_display_edits(cues, report):
     evidence = report.get('subtitle_evidence', {})
     pending = evidence.get('display_corrections')
     if not pending or pending['status'] != 'pending':
@@ -1002,7 +1017,7 @@ def plan_cues(job, lines, sections, report, fps=25, *, alternate_rows=(), editor
     measurements = {}
     display = _layout(job, report, entries, fps, terms, measurements=measurements)
     if semantic:
-        reading_margins(entries, display, fps, MIN_FRAMES)
+        reading_margins(entries, display, fps, MIN_FRAMES, points=evidence.get('display_points', ()))
     output = [cue for group in display for cue in group]
     if editorial_cues is not None and not semantic:
         # Share the current corrected utterances, clip windows, speech envelope

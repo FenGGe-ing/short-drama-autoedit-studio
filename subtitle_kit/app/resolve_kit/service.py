@@ -224,11 +224,17 @@ class KitService:
         )
         return self._with_script_mapping({**result, "script_id": script_id})
 
+    def _script_timelines(self):
+        return self.bridge.list_timelines()
+
+    def _submission_timelines(self, payload):
+        return self.list_timelines()
+
     def _with_script_mapping(self, script: dict[str, Any]) -> dict[str, Any]:
         from .core.script_parser import match_script_episodes
 
         try:
-            timelines = self.bridge.list_timelines()
+            timelines = self._script_timelines()
         except ResolveConnectionError:
             timelines = []
         public = {k: v for k, v in script.items() if k not in ("raw_text", "speakers")}
@@ -319,7 +325,7 @@ class KitService:
             raise KitError(422, "INVALID_CONFLICT_POLICY", "选择的重名归档方式无效。")
         if kind == "endframe" and payload.get("preview_only") is True:
             mode = "review"
-        timeline_set = self.list_timelines()
+        timeline_set = self._submission_timelines(payload)
         timelines: list[dict[str, Any]] = []
         for identifier in chosen:
             value = str(identifier)

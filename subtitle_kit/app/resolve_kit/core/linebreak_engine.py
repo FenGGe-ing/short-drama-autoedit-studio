@@ -25,6 +25,10 @@ _MARKER = re.compile(r"\|{1,2}\s*\[(PAUSE|GAP)(?:\s+(\d+)f)?\]\s*\|{1,2}", re.I)
 _ASCII_WORD = re.compile(r"[A-Za-z0-9]+(?:['’_\-][A-Za-z0-9]+)*")
 _MIXED_TITLE = re.compile(r"[A-Z0-9]{2,}(?:主管|经理|总监|导演|老师|医生|先生|小姐|女士|总裁|同事|部门|集团)")
 _LATIN_POSSESSIVE = re.compile(r"[我你他她它](?:们)?家?的(?=[A-Za-z0-9])")
+_AFFILIATION = re.compile(
+    r"(?:来自|加入|供职于|就职于|是|在|从)(?![我你他她它您咱这那])"
+    r"([\u3400-\u9fff]{2,4}?(?:科技|集团|公司|银行|医院|学院|大学))的"
+)
 _DEMONSTRATIVE = re.compile(r"[这那哪][个间栋辆件所只家]")
 _CLAUSE_END_NOUN = re.compile(_DEMONSTRATIVE.pattern + r"([\u3400-\u9fff]{2,4}?)[了嘛吧呢啊呀吗]?$")
 _PARTICLES = frozenset("的地得把被向给跟和与在将从对让比替")
@@ -51,6 +55,7 @@ _DIRECTIONAL = re.compile(r"[上下进出回过起][来去]")
 _FINAL_PARTICLE = frozenset("了吗吧呢啊呀啦呗嘛喽哇哩")
 _CALLS = frozenset("啊呀哎哟喂唉哇哦嗯哼诶")
 _DEGREE = {"很", "更", "最", "颇", "太", "极", "非常", "相当", "十分", "特别"}
+_TOTAL_ADVERBS = {"一共", "总共", "统共", "合计", "总计", "共计", "累计", "到底", "究竟"}
 _MODALS = {"能", "能否", "能够", "会", "得", "要", "应", "应该", "该", "可以", "必须", "愿", "愿意", "敢", "想", "请"}
 _NOMINAL = {"noun", "person", "dual", "adjective", "place", "english", "idiom"}
 _PREDICATIVE = {"verb", "dual", "auxiliary"}
@@ -352,6 +357,7 @@ def _phrase_end(words: list[_Word], index: int, max_width: int, clause_starts: s
 
 def _clause_phrases(
     words: list[_Word], max_width: int, phrases: dict[int, tuple[int, float]], joins: dict[int, float],
+    compound_hints: bool = True,
 ) -> None:
     """Score complete constructions and their internal joins using neighboring parts of speech."""
     clause_starts = _clause_starts(words)
@@ -369,6 +375,23 @@ def _clause_phrases(
         abbreviation = left.kind == "english" and left.text.isupper() and right.kind in _NOMINAL | {"verb", "unknown"}
         recipient = left.kind in _PREDICATIVE and left.text.endswith("给") and right.kind in _NOMINAL | {"pronoun"}
         next_kind = words[index + 1].kind if index + 1 < len(words) else ""
+        # An isolated modifier is especially awkward at the width limit.
+        # Use soft joins so a real pause or an impossible reading time wins.
+        if (compound_hints and len(left.text) == 1 and left.kind == "adjective" and previous in {"classifier", "number"}
+                and right.kind in {"noun", "person", "dual", "place"}):
+            joins[right.start] = 24.0
+            if index >= 3 and words[index - 3].kind == "verb" and previous == "classifier":
+                phrases[words[index - 3].start] = (right.end, 10.0)
+                if next_kind in _PREDICATIVE and words[-1].end - right.end <= max_width:
+                    phrases[right.end] = (words[-1].end, 15.0)
+            continue
+        if compound_hints and left.text in {"临", "刚", "正", "才"} and right.kind in _PREDICATIVE and len(right.text) >= 2:
+            joins[right.start] = 24.0
+            continue
+        if (compound_hints and len(left.text) == 1 and left.kind == "verb" and previous in _NOMINAL
+                and right.kind == "location" and next_kind in _PREDICATIVE | _NOMINAL):
+            joins[right.start] = 7.0
+            continue
         if left.text in {"不", "没", "别", "可"} or right.kind == "classifier" and right.text == "个":
             joins[right.start] = 5.0
             continue
@@ -504,8 +527,29 @@ def _clause_words(
     return words, interiors
 
 
+def _amount_predicate(words: list[_Word], index: int, max_width: int) -> bool:
+    """Recognize a nominalized action followed by a self-contained total or question."""
+    # The dictionary can tag a total as a noun, adjective or abbreviation.
+    # Check its actual syntactic neighbors rather than changing the POS globally.
+    if index + 2 >= len(words) or words[index + 1].text not in _TOTAL_ADVERBS:
+        return False
+    if (words[-1].end - words[index].end > max_width
+            or not any(w.kind in _PREDICATIVE for w in words[max(0, index - 4):index])):
+        return False
+    for j, word in enumerate(words[index + 2:index + 5]):
+        if word.kind == "number":
+            if not j and words[index + 1].text in {"合计", "总计", "累计"}:
+                return False
+            return all(t.kind in _NOMINAL | {"number", "classifier", "particle", "unknown"}
+                       for t in words[index + j + 3:])
+        if word.kind not in _PREDICATIVE | {"aspect"}:
+            break
+    return False
+
+
 def _lexical_phrases(
     text: str, pauses: set[int], phrase_stops: set[int], protected: set[int], max_width: int,
+    *, compound_hints: bool = True,
 ) -> tuple[set[int], dict[int, tuple[int, float]], dict[int, float], set[int], set[int]]:
     interiors = set()
     phrases = {}
@@ -521,15 +565,29 @@ def _lexical_phrases(
         group = 0
         for index, word in enumerate(words):
             if index and word.start in phrase_stops and word.start not in protected and word.start not in positions:
-                _clause_phrases(words[group:index], max_width, phrases, joins)
+                _clause_phrases(words[group:index], max_width, phrases, joins, compound_hints)
                 group = index
-        _clause_phrases(words[group:], max_width, phrases, joins)
+        _clause_phrases(words[group:], max_width, phrases, joins, compound_hints)
         for index, word in enumerate(words):
             if len(word.text) != 1 or word.start in positions or word.end in positions:
                 continue
             if word.text in _ORPHANS:
                 orphan_starts.add(word.start)
             if word.text in _PARTICLES or word.kind == "classifier" and word.text == "个":
+                if compound_hints and word.text == "的" and _amount_predicate(words, index, max_width):
+                    joins[word.end] = -5.0
+                    phrases[word.end] = (last, 14.0)
+                    continue
+                # An indivisible measure plus 的 may leave no room for the
+                # two-word noun it modifies. Keep the head together instead
+                # of carrying its last word into the following sentence.
+                if (compound_hints and word.text == "的" and index and index + 3 == len(words)
+                        and words[0].kind == "number" and words[index + 1].kind in _NOMINAL
+                        and words[index + 2].kind in _NOMINAL and last - first > max_width
+                        and all(i in positions or i in protected for i in range(first + 1, word.start))):
+                    phrases[word.end] = (last, 8.0)
+                    joins[word.end] = -3.0
+                    continue
                 # A nominalized 的 followed by a new adverbial predicate,
                 # or a time expression followed by a verb, can close a cue.
                 if word.text == "的" and index and index + 1 < len(words) and (
@@ -665,7 +723,7 @@ def _optimal_ranges(
     preferred: set[int], sentence_breaks: dict[int, int], sentence_ends: set[int], sustained_calls: set[int],
     start_frames: list[float], max_visual_chars: int, min_frames: int,
     phrases: Mapping[int, tuple[int, float]], joins: Mapping[int, float],
-    orphan_starts: set[int], dangling_ends: set[int],
+    orphan_starts: set[int], dangling_ends: set[int], shortage_cost: float = 1.6,
 ) -> list[tuple[int, int]]:
     size = len(text)
     widths = [0]
@@ -694,7 +752,7 @@ def _optimal_ranges(
                 value = whole.cost - phrases[end][1]
                 following = whole
             value = value + 18 + (max_visual_chars - width) * 0.1
-            value += max(0, min_frames - available) * 1.6
+            value += max(0, min_frames - available) * shortage_cost
             # The frame fitter can start a cue up to five frames earlier
             # in the preceding silence. Do not disqualify a sentence break
             # for this small shortfall before the fitted comparison.
@@ -835,6 +893,57 @@ def _share_reading_time(cues, stops: set[int], min_frames: int) -> None:
             before["end_frame"] -= left
 
 
+def _repair_short_groups(primary, alternate, min_frames):
+    """Reflow only a group whose fitted cues miss the minimum reading time."""
+    def deficit(rows):
+        missing = [min_frames - (r["end_frame"] - r["start_frame"]) for r in rows]
+        return sum(v > 0 for v in missing), sum(v for v in missing if v > 0)
+
+    # Only splice at a shared character edge with matching frame bounds.
+    boundaries, pos = {}, 0
+    for i, cue in enumerate(primary):
+        pos += len(cue["text"])
+        boundaries[pos] = i + 1
+    result = []
+    pos = a = b = 0
+    for i, cue in enumerate(alternate):
+        pos += len(cue["text"])
+        end = boundaries.get(pos)
+        if end is None:
+            continue
+        if (i + 1 < len(alternate) and (cue["end_frame"] != primary[end - 1]["end_frame"]
+                or alternate[i + 1]["start_frame"] != primary[end]["start_frame"])):
+            continue
+        before, after = primary[a:end], alternate[b:i + 1]
+        count, frames = deficit(before)
+        new_count, new_frames = deficit(after)
+        result.extend(after if new_count <= count and new_frames < frames else before)
+        a, b = end, i + 1
+    return result
+
+
+def _merge_short_clauses(
+    cues: list[dict[str, Any]], commas: set[int], fps: float, max_width: int,
+) -> list[dict[str, Any]]:
+    """Join only complete pairs, keeping both outer clocks and all neighboring cuts."""
+    if not commas:
+        return cues
+    rows = []
+    pos, joined = 0, False
+    for cue in cues:
+        if (rows and not joined and pos in commas and cue["start_frame"] - rows[-1]["end_frame"] <= fps * .16
+                and cue["end_frame"] - rows[-1]["start_frame"] <= fps * 2.4
+                and visual_char_len(rows[-1]["text"] + cue["text"]) <= max_width):
+            rows[-1]["text"] += cue["text"]
+            rows[-1]["end_frame"] = cue["end_frame"]
+            joined = True
+        else:
+            rows.append(cue)
+            joined = False
+        pos += len(cue["text"])
+    return rows
+
+
 def segment_timed_tokens(
     tokens: Iterable[Mapping[str, Any]], fps: float, *, hotwords: Iterable[str] = (),
     name_aliases: Iterable[str] = (),
@@ -842,12 +951,14 @@ def segment_timed_tokens(
     max_visual_chars: int = 9, min_frames: int = 13, gap_snap_sec: float = 0.5,
     preferred_breaks: Iterable[int] = (), sentence_breaks: Mapping[int, int] | None = None,
     script_breaks: Iterable[int] = (), speaker_breaks: Iterable[int] = (), sentence_ends: Iterable[int] = (),
+    same_line_commas: Iterable[int] = (),
 ) -> list[dict[str, Any]]:
     """Break aligned text into relative, end-exclusive subtitle frame ranges.
 
     script_breaks are verified dialogue boundaries in cleaned character offsets.
     They disambiguate words at a change of line, without forcing a new cue.
     speaker_breaks are verified speaker changes and always split the cue.
+    same_line_commas are uniquely aligned internal commas from a named speaker.
     sentence_ends are reliable sentence endings, allowing very short replies
     by the same speaker to share a cue. All offsets count cleaned characters.
     """
@@ -857,7 +968,8 @@ def segment_timed_tokens(
     if not chars:
         return []
     text = "".join(char.text for char in chars)
-    protected.update(_term_boundaries(text, hotwords))
+    name_positions = _term_boundaries(text, hotwords)
+    protected.update(name_positions)
     islands = _sorted_islands(speech_islands)
     assignments = _island_assignments(chars, islands)
     gaps, pauses = _boundary_gaps(chars, islands, assignments, fps, markers, gap_snap_sec)
@@ -890,14 +1002,24 @@ def segment_timed_tokens(
     phrase_stops = pauses | confirmed_breaks.keys() | punctuation | {
         index for index in range(1, len(chars)) if gaps[index] >= 0.28 * fps - 1e-9
     }
-    interiors, phrases, joins, orphan_starts, dangling_ends = _lexical_phrases(
-        text, lexical_pauses | dialogue | endings, phrase_stops, protected, max_visual_chars,
-    )
+    grouping = text, lexical_pauses | dialogue | endings, phrase_stops, protected.copy(), max_visual_chars
+    interiors, phrases, joins, orphan_starts, dangling_ends = _lexical_phrases(*grouping)
     phrases = {index: value for index, value in phrases.items() if _distinct_word_times(chars, index)}
     protected.update(interiors)
     _protect_grammatical_terms(
         text, protected, pauses | confirmed_breaks.keys(), max_visual_chars, name_aliases, lexical_pauses | endings,
     )
+    for match in _AFFILIATION.finditer(text):
+        # A following protected name makes the affiliation likely, but the
+        # inferred organization must still yield to hard timing constraints.
+        if match.end() in name_positions or match.end() + 1 not in name_positions:
+            continue
+        first, last = match.span(1)
+        interior = range(first + 1, last)
+        if last - first <= max_visual_chars and all(i not in pauses and i not in confirmed_breaks for i in interior):
+            for i in interior:
+                joins[i] = 24.0
+            dangling_ends.discard(match.end())
     # Require corroboration for raw punctuation. Only score these once
     # complete words and names are protected. A collapsed first/last
     # syllable by itself must not erase an otherwise clear sentence edge.
@@ -919,6 +1041,17 @@ def segment_timed_tokens(
         and text[i - 1] in _CALLS and gaps[i] >= 0.12 * fps - 1e-9
         and (chars[i - 1].end - chars[i - 1].start) * fps >= min_frames - 1e-9
     }
+    address_breaks = {}
+    # A repeated two-syllable address after a sentence belongs with the
+    # following words when too rapid to stand on its own. Never borrow it
+    # to fill the previous sentence solely for the comma after the address.
+    for i in dialogue:
+        if (i >= 2 and i - 2 in endings and i not in endings and i not in pauses and i not in protected
+                and i - 1 not in pauses and gaps[i - 2] > gaps[i] and gaps[i] < .20 * fps
+                and (chars[i - 1].end - chars[i - 2].start) * fps < min_frames
+                and text.count(text[i - 2:i]) >= 2):
+            if i in confirmed_breaks:
+                address_breaks[i] = confirmed_breaks.pop(i)
     for i in sustained_calls:
         confirmed_breaks[i] = 17
     endings.update(sustained_calls)
@@ -933,10 +1066,13 @@ def segment_timed_tokens(
     }
     preferred = set(preferred_breaks)
 
-    def optimize(phrase_scores, join_scores):
+    def optimize(phrase_scores, join_scores, shortage_cost=1.6, keep=None, avoid=None,
+                 scores=supported_breaks, dangling=dangling_ends):
         return _optimal_ranges(
-            text, gaps, pauses, protected, punctuation, preferred, supported_breaks, endings, sustained_calls,
-            start_frames, max_visual_chars, min_frames, phrase_scores, join_scores, orphan_starts, dangling_ends,
+            text, gaps, pauses | keep if keep else pauses, protected | avoid if avoid else protected,
+            punctuation, preferred, scores, endings, sustained_calls,
+            start_frames, max_visual_chars, min_frames, phrase_scores, join_scores, orphan_starts, dangling,
+            shortage_cost,
         )
 
     def fit(ranges):
@@ -945,7 +1081,49 @@ def segment_timed_tokens(
 
     cues = _best_reading(optimize, fit, phrases, joins, min_frames)
     _share_reading_time(cues, pauses | sentence_pauses | endings, min_frames)
-    return cues
+    if any(r["end_frame"] - r["start_frame"] < min_frames for r in cues):
+        # Compound hints are advisory. Relax them before moving cuts under
+        # timing pressure, retaining the ordinary lexical and role guards.
+        _, base_phrases, base_joins, _, base_dangling = _lexical_phrases(*grouping, compound_hints=False)
+        base_phrases = {i: v for i, v in base_phrases.items() if _distinct_word_times(chars, i)}
+        if (address_breaks or base_phrases != phrases or base_joins != joins or base_dangling != dangling_ends):
+            def relaxed(ps, js):
+                return optimize(ps, js, scores=supported_breaks | address_breaks, dangling=base_dangling)
+            fallback = _best_reading(relaxed, fit, base_phrases, base_joins, min_frames)
+            _share_reading_time(fallback, pauses | sentence_pauses | endings, min_frames)
+            cues = _repair_short_groups(cues, fallback, min_frames)
+    if any(r["end_frame"] - r["start_frame"] < min_frames for r in cues):
+        # Try a constrained reading only when normal fitting would fail.
+        # Missing a frame now costs more than a cue, particle and short-word
+        # penalty combined. Hard turns, silences and names remain indivisible.
+        existing, pos = set(), 0
+        for row in cues:
+            pos += len(row["text"])
+            existing.add(pos)
+        semantic = dialogue | endings | {p for p in preferred if type(p) is int and 0 < p < len(chars)}
+        keep = semantic & existing
+        # Do not cure a short display by shifting a single word across
+        # a confirmed clause, or by introducing a new dangling particle.
+        nearby = {edge + d for edge in semantic for d in (-1, 1) if 0 < edge + d < len(chars)}
+        avoid = (nearby | dangling_ends | orphan_starts) - existing - pauses - semantic - {0}
+        try:
+            other = fit(optimize(phrases, joins, 80.0, keep, avoid))
+        except ValueError:
+            pass
+        else:
+            _share_reading_time(other, pauses | sentence_pauses | endings, min_frames)
+            cues = _repair_short_groups(cues, other, min_frames)
+    soft = set()
+    for i in same_line_commas:
+        if (i not in dialogue or i not in supported_breaks or i in endings or i in preferred or i in markers
+                or (sentence_breaks or {}).get(i, 3) != 3 or gaps[i] > fps * .16 + 1e-9
+                or not _distinct_word_times(chars, i)):
+            continue
+        # A small ASR gap can hide a real pause between measured speech islands.
+        a, b = assignments[i - 1], assignments[i]
+        if not islands or 0 <= a <= b <= a + 1 and islands[b][0] - islands[a][1] <= .16 + 1e-9:
+            soft.add(i)
+    return _merge_short_clauses(cues, soft, fps, max_visual_chars)
 
 
 def _best_reading(optimize, fit, phrases, joins, min_frames):

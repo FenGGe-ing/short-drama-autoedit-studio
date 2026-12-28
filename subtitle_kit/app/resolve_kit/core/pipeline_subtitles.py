@@ -46,6 +46,7 @@ from .linebreak_engine import (
     visual_char_len,
 )
 from .model_pool import ModelPool
+from .recognition_cache import RecognitionCache
 from .resolve_bridge import ResolveBridge, ResolveConnectionError
 from .script_parser import correct_episode_text, episode_hotwords, organization_references, script_diff
 from .reference_context import resolve_reference
@@ -987,6 +988,7 @@ def _fill_uncovered(
     sentence_breaks: Mapping[int, int] | None = None,
     *,
     script_breaks: Sequence[int] = (),
+    same_line_commas: Sequence[int] = (),
     original_reading: str = "",
     speaker_breaks: Sequence[int] = (),
     sentence_ends: Sequence[int] = (),
@@ -1001,6 +1003,9 @@ def _fill_uncovered(
     for token in tokens:
         offsets.append(offsets[-1] + len(token["text"]))
     name_aliases = organization_references("".join(token["text"] for token in tokens), hotwords)
+    if same_line_commas and substitutions:
+        from .phrase_display import map_offset
+        same_line_commas = [map_offset(pos, substitutions) for pos in same_line_commas]
     for first, last in free:
         start_sec, end_sec = first / fps, last / fps
         # A recognizer can pin the final syllable to the exact end of the media.
@@ -1035,6 +1040,7 @@ def _fill_uncovered(
             gap_snap_sec=defaults.gap_snap_sec,
             preferred_breaks=[offset - first_char for offset in preferred_breaks if first_char < offset < end_char],
             script_breaks=[offset - first_char for offset in script_breaks if first_char < offset < end_char],
+            same_line_commas=[pos - first_char for pos in same_line_commas if first_char < pos < end_char],
             speaker_breaks=[offset - first_char for offset in speaker_breaks if first_char < offset < end_char],
             sentence_ends=[offset - first_char for offset in sentence_ends if first_char < offset < end_char],
             sentence_breaks={
@@ -1073,6 +1079,87 @@ def _fill_uncovered(
             offset = end
             results.append(row)
     return results
+
+
+def _continuous_cut(cut: int, left: dict, right: dict, wave: dict, fps: float, ends: list[float]) -> int:
+    """Resolve a fractional frame only when two adjoining syllables agree on its timestamp."""
+    edge = cut / fps
+    onset = right["start_sec"]
+    if (abs(left["end_sec"] - onset) > 1e-6
+            or not edge + .005 - 1e-9 <= onset < (cut + 1) / fps - 1e-9
+            or any(len(t["text"]) != 1 or not "\u4e00" <= t["text"] <= "\u9fff"
+                   or not .06 <= t["end_sec"] - t["start_sec"] <= .30 for t in (left, right))):
+        return cut
+
+    # Exclude islands separated by silence, weak detections, and the start of a new voice.
+    island = bisect_left(ends, edge + .16)
+    base = round(edge * 100)
+    speech, full = wave["speech_db"], wave["full_db"]
+    if (island == len(ends) or wave["speech_islands"][island]["start_sec"] > edge - .12
+            or base < 10 or base + 16 > min(len(speech), len(full))):
+        return cut
+    prev, now, following = speech[base-10:base], speech[base:base+4], speech[base+4:base+16]
+    if (not all(isinstance(x, (int, float)) and math.isfinite(x)
+                for band in (speech, full) for x in band[base-10:base+16])
+            or min(max(prev), max(now), max(following)) < -40
+            or min(max(prev[-3:]), max(now[:2])) < -42):
+        return cut
+    # Within one waveform bin the clocks alone cannot establish a spill.
+    # A short voiced pulse must independently rise and fall by at least 6 dB.
+    if (onset - edge <= .010 + 1e-6
+            and max(now) - max(max(prev[-3:]), max(following[2:5])) < 6):
+        return cut
+
+    # Give the outgoing syllable its final partial frame. Leave at least 40 ms
+    # of the incoming syllable. Require a strong tail and a dip with recovery
+    # on both the speech and full-band envelopes to allow one further frame.
+    limit = right["end_sec"] - .040 + 1e-6
+    if (cut + 1) / fps > limit:
+        return cut
+    if ((cut + 2) / fps <= limit and min(now) > -30 and min(now) >= max(max(prev), max(now)) - 12):
+        trough = min(range(base + 4, base + 10), key=speech.__getitem__)
+        if (round((trough + .5) * fps / 100) == cut + 2
+                and all(min(max(x[base:base+4]), max(x[trough+1:base+16])) - x[trough] >= 10
+                        for x in (speech, full))):
+            return cut + 2
+    return cut + 1
+
+
+def _retime_joined_cues(cues: list[dict], tokens: list[dict], wave: dict, fps: float,
+                        min_frames: int, script_lines: Sequence[str], protected: set[int]) -> None:
+    """Only change the shared edge of two generated cues within a confirmed script line."""
+    spoken = "".join(t["text"] for t in tokens)
+    if (not 23.9 <= fps <= 30 or wave.get("step_ms") != 10 or not wave.get("speech_db")
+            or not wave.get("full_db") or not wave.get("speech_islands") or not script_lines
+            or "".join(c["text"] for c in cues) != spoken):
+        return
+    ends = [i["end_sec"] for i in wave["speech_islands"]]
+    offsets = {}
+    pos = 0
+    for index, token in enumerate(tokens):
+        offsets[pos] = index
+        pos += len(token["text"])
+    script = "\n".join(script_lines)
+    plain = clean_subtitle_text(script)
+    pos = 0
+    for left, right in zip(cues, cues[1:]):
+        pos += len(left["text"])
+        at = offsets.get(pos)
+        cut = right["start_frame"]
+        if (not at or pos in protected or left["end_frame"] != cut
+                or cut - left["start_frame"] < min_frames or right["end_frame"] - cut <= min_frames
+                or min(len(left["text"]), len(right["text"])) < 3
+                or any(c.get("source") not in {"asr", "script"} or c.get("_script_issues")
+                       for c in (left, right))):
+            continue
+        anchor = left["text"][-3:] + right["text"][:3]
+        if (anchor not in script or plain.find(anchor) != plain.rfind(anchor)
+                or spoken.find(anchor) != spoken.rfind(anchor)
+                or tokens[at - 1]["text"] != left["text"][-1] or tokens[at]["text"] != right["text"][0]):
+            continue
+        value = _continuous_cut(cut, tokens[at - 1], tokens[at], wave, fps, ends)
+        if value > cut and right["end_frame"] - value >= min_frames:
+            left["end_frame"] = right["start_frame"] = value
 
 
 def _trim_quiet_short_cues(
@@ -1398,6 +1485,7 @@ class SubtitlePipeline:
         self.bridge = bridge
         self.cfg = cfg
         self.model_pool = model_pool if model_pool is not None else ModelPool(cfg)
+        self._recognition_cache = RecognitionCache()
 
     def prepare(
         self,
@@ -1448,7 +1536,9 @@ class SubtitlePipeline:
         sample_count = max(1, round(timeline["duration"] / timeline["fps"] * SAMPLE_RATE))
         if any(clip["file_path"] and Path(clip["file_path"]).is_file() for clip in clips):
             audio, used, _ = asr.stitch_timeline_pcm(
-                _ffmpeg_path(self.cfg), {"fps": timeline["fps"], "clips": clips}, 0, timeline["duration"]
+                _ffmpeg_path(self.cfg),
+                {"fps": timeline["fps"], "clips": clips, "_parallel_decode": self.use_workspace_script},
+                0, timeline["duration"],
             )
             audio = np.pad(audio, (0, max(0, sample_count - audio.size)))[:sample_count]
         else:
@@ -1475,6 +1565,8 @@ class SubtitlePipeline:
                 and all(options.get(k) is None for k in ("audio_tracks", "dialogue_tracks", "track_ids"))):
             windows = _linked_sync_windows(source, timeline, clips)
 
+        recognition = None
+
         def read_gaps(primary):
             nonlocal sync_digest
             from .supplement_audio import insert_verified, read_windows
@@ -1489,7 +1581,7 @@ class SubtitlePipeline:
             notify("transcribing", "正在核对主对白轨空档内的关联同期声。")
             before = _sync_digest(windows)
             extra, failed = read_windows(
-                windows, primary, script_lines, free, fps, language, self.model_pool, decode, _recognized_tokens,
+                windows, primary, script_lines, free, fps, language, recognition or self.model_pool, decode, _recognized_tokens,
                 separate=model_audio is not audio,
             )
             if failed:
@@ -1506,17 +1598,32 @@ class SubtitlePipeline:
             notify("transcribing", f"已从 A2 关联同期声找回 {len(extra)} 段有原声和剧本依据的对白。")
             return augmented
 
+        generated = []
         extra_asr_warning = None
         if free and used and max(wave_data["full_db"], default=-90.0) > -65.0:
             llm = options.get("llm") or self.cfg.llm
             if isinstance(llm, dict):
                 llm = LLMSettings(**llm)
             notify("transcribing", "正在进行 Qwen 转写和字级对齐。")
+            if (self.use_workspace_script and type(self.model_pool) is ModelPool
+                    and not options.get("use_llm") and not options.get("vocal_separation")
+                    and timeline["project_id"] and timeline["id"] and not warnings
+                    and len(used) == len(clips) and all(c["media_id"] for c in clips)
+                    and all(c["media_id"] for w in windows for c in w["clips"])):
+                # Re-read the timeline, manual captions and PCM on every run. Only raw model
+                # evidence from a completed draft with the same inputs can be reused.
+                recognition = self._recognition_cache.begin(self.model_pool, self.cfg, (
+                    digest, _sync_digest(windows) if windows else None, manual, language, hotwords,
+                    asdict(defaults), tuple(options.get(k) for k in ("audio_tracks", "dialogue_tracks", "track_ids")),
+                ), script_lines)
             generated, extra_asr_warning = self._transcribe_cues(
                 model_audio, timeline, wave_data, free, defaults,
                 language, script_lines, hotwords, llm if options.get("use_llm") else None, warnings, notify,
                 **({"gap_reader": read_gaps} if windows else {}),
+                **({"pool": recognition} if recognition else {}),
             )
+            if recognition and recognition.hits:
+                notify("aligning", f"已复用 {recognition.hits} 次相同原声的识别或对齐结果，正在复核字幕。")
             cues.extend(generated)
             if self.use_workspace_script and generated:
                 # Keep this out of the digest of the original Resolve timeline.
@@ -1573,6 +1680,8 @@ class SubtitlePipeline:
                 json.dumps(metadata, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
             )
             draft_dir.rename(cache_dir)
+        if recognition and generated and not extra_asr_warning and not warnings and not audit.get("error_count"):
+            recognition.commit()
         return {
             "timeline": timeline,
             "cues": cues,
@@ -1585,23 +1694,24 @@ class SubtitlePipeline:
 
     def _transcribe_cues(
         self, audio, timeline, wave_data, free, defaults, language,
-        script_lines, hotwords, llm, warnings, notify, *, gap_reader=None,
+        script_lines, hotwords, llm, warnings, notify, *, gap_reader=None, pool=None,
     ) -> tuple[list[dict], dict | None]:
         context = "人名与专有词：" + "、".join(hotwords) if hotwords else ""
-        text, baseline = self._recognize(audio, wave_data, language, context)
+        text, baseline = self._recognize(audio, wave_data, language, context, **({"pool": pool} if pool else {}))
+        pool = pool or self.model_pool
         if not text and not baseline:
             return [], None
         if not text:
             text = "".join(token["text"] for token in baseline)
         if "".join(token["text"] for token in baseline) != text:
-            baseline = _align_episode(self.model_pool, audio, text, language, baseline)
+            baseline = _align_episode(pool, audio, text, language, baseline)
         if gap_reader is not None:
             baseline = gap_reader(baseline)
             text = "".join(token["text"] for token in baseline)
         if self.use_workspace_script and script_lines and llm is None:
             from .spoken_prefix import recover_prefixes
             baseline, recovered = recover_prefixes(
-                baseline, script_lines, audio, self.model_pool, wave_data, free, timeline["fps"], language,
+                baseline, script_lines, audio, pool, wave_data, free, timeline["fps"], language,
             )
             if recovered:
                 text = "".join(token["text"] for token in baseline)
@@ -1659,7 +1769,7 @@ class SubtitlePipeline:
         elif revised != text:
             notify("aligning", "正在用本地模型重新对齐改动后的文字。")
             try:
-                baseline = _align_episode(self.model_pool, audio, revised, language, baseline)
+                baseline = _align_episode(pool, audio, revised, language, baseline)
             except (RuntimeError, ValueError):
                 warnings.append("校对后的文本无法重新锁帧，已保留原转写供审校。")
                 revised = text
@@ -1673,14 +1783,14 @@ class SubtitlePipeline:
                 for mark, gap in sentence_breaks.items() if block.a < mark < block.a + block.size
             }
         baseline = _recover_collapsed_words(
-            self.model_pool, audio, baseline, wave_data, free, timeline["fps"], defaults, language, hotwords,
+            pool, audio, baseline, wave_data, free, timeline["fps"], defaults, language, hotwords,
         )
         substitutions = []
         timing_notes = []
         if self.use_workspace_script and source != "llm" and len(revised) == len(text):
             from .phrase_timing import recover_clocks
             baseline, adjusted, timing_notes = recover_clocks(
-                self.model_pool, audio, baseline, text, wave_data, free, timeline["fps"], language,
+                pool, audio, baseline, text, wave_data, free, timeline["fps"], language,
                 sentence_breaks, sentence_ends, speaker_breaks, script_lines if supported else (),
             )
             if adjusted:
@@ -1705,6 +1815,7 @@ class SubtitlePipeline:
         cues = _fill_uncovered(
             baseline, free, timeline, wave_data, defaults, hotwords, source, preferred_breaks, sentence_breaks,
             script_breaks=script_breaks if source != "llm" else (),
+            same_line_commas=getattr(script_lines, "same_line_commas", ()) if source != "llm" else (),
             speaker_breaks=speaker_breaks if source != "llm" else (),
             sentence_ends=sentence_ends if source != "llm" else (),
             original_reading=text if self.use_workspace_script and (local_spelling or substitutions) else "",
@@ -1714,13 +1825,25 @@ class SubtitlePipeline:
             cues[0].setdefault("_script_issues", []).append(_cue_issue(
                 "SCRIPT_UNMATCHED", "本集对白与剧本匹配不足，请检查剧本集数和对白音轨。",
             ))
+        if (self.use_workspace_script and supported and script_lines and source != "llm"
+                and list(free) == [(0, timeline["duration"])]):
+            protected = {*script_breaks, *sentence_breaks, *speaker_breaks, *sentence_ends, *preferred_breaks}
+            for repair in timeline.get("local_timing_repairs", ()):
+                start, stop = repair["affected_start"], repair["end"]
+                if substitutions:
+                    start, stop = map_offset(start, substitutions), map_offset(stop, substitutions)
+                protected.update(range(start, stop + 1))
+            _retime_joined_cues(
+                cues, baseline, wave_data, timeline["fps"], defaults.min_frames, script_lines, protected,
+            )
         _trim_quiet_short_cues(
-            self.model_pool, audio, cues, wave_data, free, timeline["fps"], defaults.min_frames, language,
+            pool, audio, cues, wave_data, free, timeline["fps"], defaults.min_frames, language,
         )
         return cues, warning
 
-    def _recognize(self, audio: Any, wave_data: dict, language: str, context: str) -> tuple[str, list[dict]]:
-        batched = getattr(self.model_pool, "transcribe_segments", None)
+    def _recognize(self, audio: Any, wave_data: dict, language: str, context: str, *, pool=None) -> tuple[str, list[dict]]:
+        pool = pool or self.model_pool
+        batched = getattr(pool, "transcribe_segments", None)
         if callable(batched) and self.cfg.asr_device.lower() != "cpu":
             cuts = _asr_chunk_bounds(wave_data, len(audio))
             intervals = list(zip(cuts, cuts[1:]))
@@ -1741,7 +1864,7 @@ class SubtitlePipeline:
                 except (AttributeError, KeyError, RuntimeError, TypeError, ValueError):
                     # Whole-episode inference can recover text from ambiguous segment results.
                     pass
-        recognized = self.model_pool.transcribe(audio, language=language, context=context)
+        recognized = pool.transcribe(audio, language=language, context=context)
         return _recognized_tokens(recognized, len(audio) / SAMPLE_RATE)
 
     @staticmethod

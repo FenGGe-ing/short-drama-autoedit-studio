@@ -144,18 +144,28 @@ def metadata_fit(description,kind,*,intensity=None):
     """Signed relevance in [-1, 1]. Unlabelled music has zero metadata cost."""
     kind = ALIASES.get(kind,kind)
     strength = _intensity(intensity) if kind=='light' else None
-    title,hint = _split_history_hint(_description(description))
-    soft = strength is not None and strength<.5
-    tag = _metadata_fit(title,kind,soft)
-    if tag or not hint:
-        return tag
-    # A migrated folder (e.g. 温情·浪漫) groups different uses. It can
-    # nominate an unlabelled track for audition, never veto its real title.
-    return .18 if any(_metadata_fit(part,kind,soft) > 0 for part in hint.split('·')) else 0.
+    return _metadata_fit(str(description or ''),kind,strength is not None and strength<.5)
 
 
 @lru_cache(maxsize=131072)
-def _metadata_fit(text,kind,soft_light=False):
+def _metadata_fit(description,kind,soft_light=False):
+    # A following episode may rank the same catalogue again. Cache only
+    # text and mood evidence, never paths, reservations, tie order or picks.
+    title,hint = _split_history_hint(_description(description))
+    tag = _title_fit(title,kind,soft_light)
+    if tag or not hint:
+        return tag
+    return _history_fit(hint,kind,soft_light)
+
+
+@lru_cache(maxsize=1024)
+def _history_fit(hint,kind,soft):
+    # A migrated folder (e.g. 温情·浪漫) groups different uses. It can
+    # nominate an unlabelled track for audition, never veto its real title.
+    return .18 if any(_title_fit(part,kind,soft) > 0 for part in hint.split('·')) else 0.
+
+
+def _title_fit(text,kind,soft_light=False):
     hits = _known_tags(text)
     if kind=='conflict':
         if CLOWNING_TAG.search(text) or PHYSICAL_SCORE.search(text) or MISSION_TAG.search(text):
@@ -288,46 +298,81 @@ class ExcerptMeasurements:
         self.impact_area = np.r_[0.,np.cumsum(self.impact*self.durations)]
 
     def measure(self,start,duration):
-        first = max(0,int(np.searchsorted(self.times,start,side='right'))-1)
-        last = int(np.searchsorted(self.times,start+duration))
-        times = self.times[first:last]
-        overlaps = np.maximum(0,np.minimum(times+self.durations[first:last],start+duration)-np.maximum(times,start))
-        rms = self.columns['rms_db'][first:last]
-        audible = rms>self.audible_floor
+        return self.measure_many([start],duration)[0]
+
+    def measure_many(self,starts,duration):
+        """Batch equal-width slices without padding, dropping offsets or changing summation order."""
+        starts = np.asarray(starts,dtype=float)
+        first = np.maximum(0,np.searchsorted(self.times,starts,side='right')-1)
+        widths = np.searchsorted(self.times,starts+duration)-first
+        results = [None]*len(starts)
+        for width in np.unique(widths):
+            if width < 1:
+                continue
+            rows = np.flatnonzero(widths==width)
+            # Limit scratch space even for long passages in a 15-minute source.
+            batch = max(1,65536//int(width))
+            for begin in range(0,len(rows),batch):
+                group = rows[begin:begin+batch]
+                indices = first[group,None]+np.arange(width)
+                self._measure_group(starts[group,None],duration,indices,group,results)
+        return results
+
+    def _measure_group(self,starts,duration,indices,group,results):
+        times = self.times[indices]
+        overlaps = np.maximum(0,np.minimum(times+self.durations[indices],starts+duration)-np.maximum(times,starts))
+        audible = self.columns['rms_db'][indices]>self.audible_floor
         weights = overlaps*audible
-        coverage = float(weights.sum()/duration)
-        if not len(audible) or coverage < .80 or not audible[0] or not audible[-1]:
-            return None
-        if not audible.all():
-            breaks = np.flatnonzero(np.diff(np.r_[False,~audible,False])).reshape(-1,2)
-            if any(overlaps[a:b].sum()>=.8 for a,b in breaks):
-                return None
-        weights /= weights.sum()
-        drive = self.drive[first:last]
-        impact = self.impact[first:last]
-        result = {key:float(np.dot(values[first:last],weights)) for key,values in self.columns.items()}
+        totals = weights.sum(axis=1)
+        coverage = totals/duration
+        valid = (coverage>=.80) & audible[:,0] & audible[:,-1]
+        # Check each actual run of silence including its fractional edge bins.
+        for i in np.flatnonzero(valid & ~audible.all(axis=1)):
+            breaks = np.flatnonzero(np.diff(np.r_[False,~audible[i],False])).reshape(-1,2)
+            if any(overlaps[i,a:b].sum()>=.8 for a,b in breaks):
+                valid[i] = False
+        if not valid.any():
+            return
+        indices = indices[valid]
+        weights = weights[valid]/totals[valid,None]
+
+        vecdot = getattr(np,'vecdot',None)
+
+        def weighted(values):
+            if vecdot is not None:
+                return vecdot(values,weights)
+            return np.array([np.dot(row,w) for row,w in zip(values,weights)])
+
+        rms,drive,impact = self.columns['rms_db'][indices],self.drive[indices],self.impact[indices]
+        result = {key:weighted(values[indices]) for key,values in self.columns.items()}
         mean_level = result['rms_db']
-        edge_bins = max(1,min(len(times)//2,len(times)//4+1))
-        level_change = float(np.mean(rms[-edge_bins:])-np.mean(rms[:edge_bins]))
-        drive_change = float(np.mean(drive[-edge_bins:])-np.mean(drive[:edge_bins]))
+        width = indices.shape[1]
+        edge = max(1,min(width//2,width//4+1))
+        level_change = rms[:,-edge:].mean(axis=1)-rms[:,:edge].mean(axis=1)
+        drive_change = drive[:,-edge:].mean(axis=1)-drive[:,:edge].mean(axis=1)
         arc = .56*np.clip(level_change/10,-1,1)+.44*np.clip(drive_change/.32,-1,1)
         force = .65*drive+.35*impact
-        late_push = float(np.median(force[-edge_bins:])-np.median(force[:max(1,len(times)*3//5)]))
-        result.update(drive=float(np.dot(drive,weights)),impact=float(np.dot(impact,weights)),
-                      heavy_share=float(np.dot(impact>.64,weights)),coverage=coverage,
-                      dynamic_std_db=float(np.sqrt(np.dot((rms-mean_level)**2,weights))),
-                      rise=float(arc), late_push=late_push,entry_peak_db=float(max(0.,rms[0]-mean_level)),
-                      attack_coverage=float(np.dot(self.columns['attack_rate'][first:last]>0,weights)),
-                      speech_risk=float(np.dot(self.columns['speech_band'][first:last]*
-                                               (.70+.30*impact),weights)))
-        return result
+        late_push = np.median(force[:,-edge:],axis=1)-np.median(force[:,:max(1,width*3//5)],axis=1)
+        result.update(drive=weighted(drive),impact=weighted(impact),
+                      heavy_share=weighted(impact>.64),coverage=coverage[valid],
+                      dynamic_std_db=np.sqrt(weighted((rms-mean_level[:,None])**2)),
+                      rise=arc,late_push=late_push,entry_peak_db=np.maximum(0.,rms[:,0]-mean_level),
+                      attack_coverage=weighted(self.columns['attack_rate'][indices]>0),
+                      speech_risk=weighted(self.columns['speech_band'][indices]*(.70+.30*impact)))
+        fields = tuple(result)
+        values = zip(*(column.tolist() for column in result.values()))
+        for row,features in zip(group[valid],values):
+            results[row] = dict(zip(fields,features))
 
     def outline(self,start,bounds):
         durations = bounds[:,1]-bounds[:,0]
-        source_edges = start+bounds.ravel()
-        drive = np.diff(np.interp(source_edges,self.edges,self.drive_area).reshape(-1,2),axis=1).ravel()/durations
-        impact = np.diff(np.interp(source_edges,self.edges,self.impact_area).reshape(-1,2),axis=1).ravel()/durations
-        return np.column_stack((drive,impact))
+        source_edges = np.asarray(start)[...,None]+bounds.ravel()
+
+        def average(area):
+            values = np.interp(source_edges,self.edges,area)
+            return (values[...,1::2]-values[...,::2])/durations
+
+        return np.stack((average(self.drive_area),average(self.impact_area)),axis=-1)
 
 
 def _section_shape(section,length):
@@ -351,13 +396,13 @@ def _section_shape(section,length):
 
 
 def _shape_cost(outline,changes):
-    measured = np.diff(.70*outline[:,0]+.30*outline[:,1])
+    measured = np.diff(.70*outline[...,0]+.30*outline[...,1])
     # Sustained cues may vary phrasing. Penalize movement in the wrong
     # direction more than a smaller rise over the same dramatic transition.
     moving = np.abs(changes)>=.043
     mismatch = np.where(moving,np.maximum(0.,np.abs(changes)*.65-np.sign(changes)*measured),
                         np.maximum(0.,np.abs(measured)-.18)*.45)
-    return .39*float(mismatch.mean())
+    return .39*mismatch.mean(axis=-1)
 
 
 def _shape_receipt(measurements,start,shape):
@@ -781,7 +826,7 @@ def _match_excerpt(job,path,seconds,section,work,*,description=None,turn=None,us
             starts=sorted(set(starts).union(np.round(onsets[::max(1,(len(onsets)+95)//96)],5)))
     if turn is not None:
         from music_turn import source_options
-        starts=source_options(profile,starts,length,turn)
+        starts=list(source_options(profile,starts,length,turn))
     elif used:
         # Include the exact exit of each used passage. A half-second search
         # grid can miss the only available interval at the end of a track.
@@ -789,22 +834,27 @@ def _match_excerpt(job,path,seconds,section,work,*,description=None,turn=None,us
                        if 0<=p<=available-length
                        and all(p>=hi or p+length<=lo for lo,hi in used)})
     candidates = []
-    for start in starts:
-        features = measurements.measure(float(start),length)
+    features_by_start = measurements.measure_many(starts,length)
+    if shape:
+        shape_costs = _shape_cost(measurements.outline(starts,shape[1]),shape[2])
+    if setup is not None:
+        setup_outlines = measurements.outline(starts,setup)
+    if action:
+        action_outlines = measurements.outline(starts,bounds)
+    for index,(start,features) in enumerate(zip(starts,features_by_start)):
         if features is None:
             continue
         distance,costs = _acoustic_fit(features,kind,intensity,arc,dialogue)
         mismatch = _mismatch(features,kind,tag,distance,arc,length,dialogue)
         score = distance-.155*tag
         if shape:
-            outline = measurements.outline(start,shape[1])
-            costs['section_shape'] = _shape_cost(outline,shape[2])
+            costs['section_shape'] = float(shape_costs[index])
             score += costs['section_shape']
         if setup is not None:
-            costs['spoken_setup']=_setup_cost(measurements.outline(start,setup),kind)
+            costs['spoken_setup']=_setup_cost(setup_outlines[index],kind)
             score+=costs['spoken_setup']
         if action:
-            costs['action_arc']=_action_cost(measurements.outline(start,bounds))
+            costs['action_arc']=_action_cost(action_outlines[index])
             delta=float(np.min(np.abs(attacks-start-accent))) if len(attacks) else 1.
             costs['action_attack']=.12*min(1.,delta/.12)
             score+=costs['action_arc']+costs['action_attack']

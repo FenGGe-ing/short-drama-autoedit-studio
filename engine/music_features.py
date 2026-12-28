@@ -169,6 +169,26 @@ def _excerpt_pulse(profile,start,length):
     return pulse_metrics(series[first:last],length,hop)
 
 
+def _window_levels(data):
+    """Measure full half-seconds together, keeping the unpadded last window."""
+    width = RATE//2
+    full = len(data)//width*width
+
+    def levels(samples):
+        squares = samples**2
+        energy = np.sqrt(squares.mean(axis=1))
+        usable = squares[:,:squares.shape[1]//160*160]
+        envelope = np.sqrt(usable.reshape(len(samples),-1,160).mean(axis=2))
+        changes = np.abs(np.diff(envelope,axis=1)).mean(axis=1)
+        for rms,change,level in zip(energy,changes,envelope.mean(axis=1)):
+            yield float(rms),float(change/(level+1e-8))
+
+    for start in range(0,full,width*128):
+        yield from levels(data[start:min(full,start+width*128)].reshape(-1,width))
+    if len(data)-full>=RATE//4:
+        yield from levels(data[None,full:])
+
+
 def _window_measurements(data, frames, attacks):
     """Half-second windows preserve changes in pulse, texture and dynamics."""
     hop = PULSE_HOP/RATE
@@ -182,31 +202,40 @@ def _window_measurements(data, frames, attacks):
     # Require upper impact for a layered accent. Two moving bass voices by
     # themselves are common in underscore and dialogue music.
     layered = (prominent.sum(axis=1)>=2) & prominent[:,2]
+    starts = np.arange(0,len(data)-RATE//4+1,RATE//2)
+    times = starts/RATE
+    durations = np.minimum(RATE//2,len(data)-starts)/RATE
+    lower = np.maximum(0,np.ceil((times-origin)/hop).astype(np.intp))
+    upper = np.minimum(len(frames),np.ceil((times+durations-origin)/hop).astype(np.intp))
+    firsts,lasts = np.searchsorted(peaks,(lower,upper))
+    # Frame counts differ at the edges. Never pad the bass distribution.
+    bass_ratio = frames[:,4]/(frames[:,5]+1e-14)
+    bass_floor = np.empty(len(times))
+    widths = upper-lower
+    for width in np.unique(widths):
+        group = np.flatnonzero(widths==width)
+        bins = lower[group,None]+np.arange(width)
+        bass_floor[group] = np.quantile(bass_ratio[bins],.25,axis=1)
+
     rows = []
-    for first in range(0,len(data)-RATE//4+1,RATE//2):
-        section = data[first:first+RATE//2]
-        start = first/RATE
-        duration = len(section)/RATE
-        lo = max(0,int(np.ceil((start-origin)/hop)))
-        hi = min(len(frames),int(np.ceil((start+duration-origin)/hop)))
+    for i,(energy,motion) in enumerate(_window_levels(data)):
+        start,duration = float(times[i]),float(durations[i])
+        lo,hi = lower[i],upper[i]
         spectrum = frames[lo:hi]
-        band_power = spectrum[:,3:5].sum(axis=0)/(float(spectrum[:,5].sum())+1e-14)
-        energy = float(np.sqrt(np.mean(section**2)))
-        envelope = np.sqrt(np.mean(section[:len(section)//160*160].reshape(-1,160)**2,axis=1))
-        motion = float(np.mean(np.abs(np.diff(envelope)))/(envelope.mean()+1e-8))
         weights, centroids, fluxes, entropies = spectrum[:,5:].T
-        brightness = float(np.dot(centroids,weights)/(float(weights.sum())+1e-14))
-        entropy = float(np.dot(entropies,weights)/(float(weights.sum())+1e-14))
+        power = float(weights.sum())+1e-14
+        band_power = spectrum[:,3:5].sum(axis=0)/power
+        brightness = float(np.dot(centroids,weights)/power)
+        entropy = float(np.dot(entropies,weights)/power)
         flux = float(fluxes.mean())
         activity = float(np.clip(motion*1.4+flux*.22+brightness*.35,0,1))
         pulse = attacks[lo:hi,0]
-        left, right = np.searchsorted(peaks,(lo,hi))
-        bass_ratio = spectrum[:,4]/(weights+1e-14)
+        left,right = firsts[i],lasts[i]
         selected_peaks = peaks[left:right]
         rows.append(dict(at=start, duration=duration, rms_db=round(20*np.log10(max(energy,1e-9)),3),
                          activity=round(activity,5), brightness=round(brightness,5),
                          bass=round(float(band_power[1]),5), speech_band=round(float(band_power[0]),5),
-                         bass_floor=round(float(np.quantile(bass_ratio,.25)),5),
+                         bass_floor=round(float(bass_floor[i]),5),
                          entropy=round(entropy,5), flux=round(flux,5),
                          attack_rate=round((right-left)/duration,5),
                          attack_strength=round(float(attack_size[selected_peaks].sum())/duration,5),

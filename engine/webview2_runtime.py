@@ -207,7 +207,7 @@ def ready_to_open(script, *, restarted=False):
         # Fresh process only: pywebview selects its rendering backend on import.
         # Never replay a job, pass unrelated arguments or request an OS restart.
         try:
-            _start([sys.executable, '-B', '-X', 'utf8', str(script), RESTART_FLAG], root)
+            _start([sys.executable, '-I', '-B', '-X', 'utf8', str(script), RESTART_FLAG], root)
         except OSError as error:
             raise SetupError('WebView2 已安装，但工作台自动重启失败。请重新双击工作台 EXE。') from error
         return False

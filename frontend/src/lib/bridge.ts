@@ -71,32 +71,23 @@ declare global {
   }
 }
 
-let cachedDesktopMode: boolean | null = null;
-
 export function isDesktopHost(): boolean {
-  if (cachedDesktopMode !== null) {
-    return cachedDesktopMode;
-  }
-  return Boolean(window.pywebview?.api);
+  // WebView2 can appear well before pywebview has installed callable methods.
+  return Boolean(window.pywebview || (window as Window & { chrome?: { webview?: unknown } }).chrome?.webview);
 }
 
 export function waitForBridge(timeoutMs = 2500): Promise<boolean> {
-  if (window.pywebview?.api) {
-    cachedDesktopMode = true;
-    return Promise.resolve(true);
-  }
+  const usable = () => typeof window.pywebview?.api?.get_initial_state === "function";
+  if (usable()) return Promise.resolve(true);
   return new Promise((resolve) => {
-    let settled = false;
     const finish = (ready: boolean) => {
-      if (settled) return;
-      settled = true;
-      cachedDesktopMode = ready;
+      window.clearTimeout(timer);
       window.removeEventListener("pywebviewready", onReady);
       resolve(ready);
     };
-    const onReady = () => finish(Boolean(window.pywebview?.api));
+    const onReady = () => { if (usable()) finish(true); };
+    const timer = window.setTimeout(() => finish(usable()), timeoutMs);
     window.addEventListener("pywebviewready", onReady);
-    window.setTimeout(() => finish(Boolean(window.pywebview?.api)), timeoutMs);
   });
 }
 

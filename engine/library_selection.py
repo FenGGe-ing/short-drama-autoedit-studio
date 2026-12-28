@@ -195,6 +195,32 @@ def local_candidates(app_dir, role):
     return results
 
 
+def verified_path_keys(paths, registered, file_key):
+    """Resolve the current name again, even for the task's verified originals."""
+    if os.name == 'nt':
+        import nt
+        final_path = getattr(nt, '_getfinalpathname', None)
+    else:
+        final_path = None
+    for path in paths:
+        if final_path is not None and registered:
+            name = os.fspath(path)
+            # Only a byte-for-byte match of a registered local path with the
+            # live Windows handle result can skip Path.resolve's extra work.
+            # Any alias, changed casing, failed lookup or new path still
+            # goes through the normal Resolve media-key implementation.
+            if isinstance(name, str) and re.match(r'^[a-zA-Z]:\\', name):
+                key = os.path.normcase(name)
+                if key in registered:
+                    try:
+                        if final_path(name) == '\\\\?\\' + name:
+                            yield key
+                            continue
+                    except (OSError, ValueError):
+                        pass
+        yield file_key(path)
+
+
 def bind_originals(job, specs):
     """Pin the identity of each selected local file, not the hash of an equivalent recording."""
     registered = job.get('_virtual_audio')

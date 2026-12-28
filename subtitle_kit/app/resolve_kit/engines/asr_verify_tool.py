@@ -475,12 +475,14 @@ def _preflight_readable(file_path, label="Media file"):
         ) from exc
 
 
-def _decode_ffmpeg_s16le(ffmpeg_bin, file_path, start_sec=0.0, dur_sec=None, speed=1.0):
+def _decode_ffmpeg_s16le(ffmpeg_bin, file_path, start_sec=0.0, dur_sec=None, speed=1.0, *, single_thread=False):
     import numpy as np
 
     _preflight_readable(file_path)
 
     cmd = [ffmpeg_bin, "-v", "error"]
+    if single_thread:
+        cmd.extend(["-threads", "1", "-filter_threads", "1"])
     if start_sec > 0.0:
         cmd.extend(["-ss", f"{start_sec:.4f}"])
     if dur_sec is not None and dur_sec > 0.0:
@@ -541,7 +543,65 @@ def _save_pcm_wav(pcm_f32, out_path, sr=16000):
         wf.writeframes(pcm_i16.tobytes())
 
 
+def _decode_workers(packet):
+    """Only prefetch short, local clips when the subtitle workspace opts in."""
+    clips = packet.get("clips")
+    if not packet.get("_parallel_decode") or not isinstance(clips, list) or len(clips) < 2:
+        return 1
+    workers = min(3, (os.cpu_count() or 1) // 2, len(clips))
+    if workers < 2:
+        return 1
+    try:
+        fps = float(packet.get("fps", 25.0))
+        drives = set()
+        for clip in clips:
+            path = Path(clip.get("file_path") or "")
+            if not path.is_absolute() or path.anchor.startswith(("\\\\", "//")):
+                return 1
+            seconds = (int(clip["end"]) - int(clip["start"])) / fps
+            # Bound both decoded input and stretched output per worker.
+            if not 0 < seconds * max(1.0, _normalize_speed(clip.get("speed"))) <= 45:
+                return 1
+            drives.add(path.anchor)
+        if os.name == "nt":
+            import ctypes
+            if any(ctypes.windll.kernel32.GetDriveTypeW(root) != 3 for root in drives):
+                return 1  # Only fixed local drives, including when a share has a drive letter.
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, ArithmeticError):
+        return 1
+    return workers
+
+
+def _ordered_decodes(decode, clips, workers):
+    if workers == 1:
+        yield from map(decode, clips)
+        return
+    from collections import deque
+    from concurrent.futures import ThreadPoolExecutor
+
+    # An unrestricted executor.map would retain the whole episode behind a slow first clip.
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="subtitle-pcm") as pool:
+        pending = deque()
+        for clip in clips:
+            pending.append(pool.submit(decode, clip))
+            if len(pending) == workers:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
 def stitch_timeline_pcm(ffmpeg_bin, packet, win_s, win_e):
+    workers = _decode_workers(packet)
+    if workers > 1:
+        try:
+            return _stitch_timeline_pcm(ffmpeg_bin, packet, win_s, win_e, workers)
+        except (OSError, RuntimeError):
+            # Resource-constrained hosts and older external FFmpeg builds get the serial path.
+            pass
+    return _stitch_timeline_pcm(ffmpeg_bin, packet, win_s, win_e, 1)
+
+
+def _stitch_timeline_pcm(ffmpeg_bin, packet, win_s, win_e, workers):
     import numpy as np
 
     fps = float(packet.get("fps", 25.0))
@@ -550,22 +610,29 @@ def stitch_timeline_pcm(ffmpeg_bin, packet, win_s, win_e):
     mix = np.zeros(total_samples, dtype=np.float32)
     used_clips = []
 
-    for c in packet.get("clips", []):
+    def decode(c):
         c_start = int(c["start"])
         c_end = int(c["end"])
         ov_s = max(win_s, c_start)
         ov_e = min(win_e, c_end)
         if ov_e <= ov_s:
-            continue
+            return None
         file_path = c.get("file_path")
         if not file_path or not Path(file_path).is_file():
-            continue
+            return None
 
         spd = _normalize_speed(c.get("speed", 100.0))
         src_offset = float(c.get("src_start_sec", 0.0))
         src_ss = max(0.0, src_offset + ((ov_s - c_start) / fps) * spd)
         src_dur = ((ov_e - ov_s) / fps) * spd
-        pcm = _decode_ffmpeg_s16le(ffmpeg_bin, file_path, start_sec=src_ss, dur_sec=src_dur, speed=spd)
+        options = {"single_thread": True} if workers > 1 else {}
+        pcm = _decode_ffmpeg_s16le(ffmpeg_bin, file_path, start_sec=src_ss, dur_sec=src_dur, speed=spd, **options)
+        return c, file_path, spd, ov_s, ov_e, pcm
+
+    for decoded in _ordered_decodes(decode, packet.get("clips", []), workers):
+        if decoded is None:
+            continue
+        c, file_path, spd, ov_s, ov_e, pcm = decoded
         if pcm.size == 0:
             continue
 

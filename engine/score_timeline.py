@@ -160,9 +160,13 @@ def compare_copy(source,copy):
     check(content(source)==content(copy),'副本与源时间线的画面、轨道或剪点属性不一致')
 
 
-def index_libraries(music_paths, effects_paths):
+def index_libraries(music_paths, effects_paths, *, registered=None):
     """Resolve library aliases once for this task, without caching live timeline paths."""
-    return tuple(frozenset(clips.file_key(path) for path in paths) for paths in (music_paths, effects_paths))
+    if not registered:
+        return tuple(frozenset(clips.file_key(path) for path in paths) for paths in (music_paths, effects_paths))
+    from library_selection import verified_path_keys
+    return tuple(frozenset(verified_path_keys(paths, registered.get(role), clips.file_key))
+                 for role, paths in (('music', music_paths), ('sfx', effects_paths)))
 
 
 def classify(state, music_paths, effects_paths, *, include_music=True, include_sfx=True, library_index=None):

@@ -192,7 +192,8 @@ def plan(job: dict, work: Path, *, source_rows=None) -> dict:
         print(f"已读取第{job['episode']}集，共{len(lines)}句对白、{len(rows)}条素材",flush=True)
         if any('units' not in row for row in rows):
             with stage(report,'识别对白和定位词时码'):
-                speech(rows,root,force_cpu=job.get('_planning_cpu',False))
+                from score_speech import edit_options
+                speech(rows,root,force_cpu=job.get('_planning_cpu',False),**edit_options(job,work))
         else:
             report['shared_speech_evidence']=True
         from cut_decisions import assemble, decisions

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 from datetime import datetime
@@ -16,7 +17,7 @@ import time
 from uuid import uuid4
 
 
-APP_VERSION = "v0.4.1-rc.19"
+APP_VERSION = "v0.4.1-rc.20"
 APP_TITLE = "自动剪辑工作台"
 APP_USER_MODEL_ID = "AutoEdit.Studio.Desktop"
 
@@ -24,6 +25,7 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 from engine import model_api
+from engine.bundled_readiness import bundled_error, checked_bundled_profile
 from engine.native.state import write as write_json
 from engine.task_recovery import own_worker, resume_flag
 from engine.virtual_library_dialogs import VirtualLibraryBridge
@@ -134,7 +136,7 @@ def read_json_version(path):
         with Path(path).open(encoding="utf-8-sig") as stream:
             value = json.load(stream)
             metadata = os.fstat(stream.fileno())
-    except (OSError, UnicodeError, ValueError):
+    except (OSError, UnicodeError, ValueError, RecursionError):
         return {}, None
     if not isinstance(value, dict):
         return {}, None
@@ -143,6 +145,55 @@ def read_json_version(path):
 
 def read_json(path):
     return read_json_version(path)[0]
+
+
+def _read_preferences():
+    """Missing, invalid and temporarily inaccessible settings have different remedies."""
+    try:
+        data = SETTINGS_PATH.read_bytes()
+    except FileNotFoundError:
+        return {}, None
+    try:
+        saved = json.loads(data.decode("utf-8-sig"))
+        if isinstance(saved, dict):
+            return saved, None
+    except (ValueError, RecursionError):
+        pass
+    return {}, data
+
+
+def _desktop_lock(name, *, retries=0):
+    """Hold a per-installation lock until the returned file handle is closed."""
+    folder = SETTINGS_PATH.parent / "数据"
+    folder.mkdir(exist_ok=True)
+    stream = (folder / name).open("a+b")
+    try:
+        stream.seek(0)
+        for attempt in range(retries + 1):
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return stream
+            except OSError:
+                if attempt == retries:
+                    raise
+                time.sleep(0.02)
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _saved_path(value):
+    if not value or "\x00" in value:
+        return None
+    try:
+        return application_path(value)
+    except (OSError, RuntimeError, ValueError):
+        return None
 
 
 def normalize_preferences(raw=None, *, autofill_installation=False):
@@ -160,15 +211,26 @@ def normalize_preferences(raw=None, *, autofill_installation=False):
         else:
             raw_value = source.get(key)
             text = raw_value.strip() if isinstance(raw_value, str) else default
+            if "\x00" in text or any("\ud800" <= ch <= "\udfff" for ch in text):
+                text = default
             if key in PATH_TYPES:
                 text = text.strip('"')
             values[key] = text
 
     if autofill_installation and detected_install:
-        saved_installation = values["installation"]
-        possible_installation = (APP_DIR / saved_installation) if saved_installation else None
-        if not saved_installation or not (possible_installation / RUNTIME_PATH).is_file():
+        saved = _saved_path(values["installation"])
+        if (not saved or not (saved / RUNTIME_PATH).is_file()
+                or (not (saved / "runtime/ffmpeg.exe").is_file()
+                    and (Path(detected_install) / "runtime/ffmpeg.exe").is_file())):
             values["installation"] = detected_install
+    if autofill_installation:
+        home = _saved_path(values["resolve_home"])
+        if home and home.is_file():
+            home = home.parent
+        if home and (home / "fusionscript.dll").is_file():
+            values["resolve_home"] = str(home)
+        elif detected_resolve:
+            values["resolve_home"] = detected_resolve
 
     theme = source.get("ui_theme")
     values["ui_theme"] = theme if theme in ("dark", "light") else DEFAULT_THEME
@@ -185,19 +247,20 @@ def probe_environment(installation="", resolve_home=""):
     has_asr = False
     has_bundled_model = False
     bundled_label = ""
+    bundled_issue = ""
     if install_text:
         try:
             install_path = application_path(install_text)
             has_asr = (install_path / RUNTIME_PATH).is_file()
-            for candidate_root in (APP_DIR, install_path):
-                profile_file = candidate_root / BUNDLED_MODEL_PROFILE
-                if profile_file.is_file():
+            try:
+                profile_data = checked_bundled_profile(install_path)
+            except ValueError as error:
+                bundled_issue = str(error)
+            else:
+                if profile_data:
                     has_bundled_model = True
-                    profile_data = read_json(profile_file)
-                    label = profile_data.get("label")
-                    bundled_label = f"{label} (内置)" if isinstance(label, str) and label.strip() else "Qwen4 (内置)"
-                    break
-        except (OSError, RuntimeError):
+                    bundled_label = f"{profile_data['label']} (内置)"
+        except (OSError, RuntimeError, ValueError):
             has_asr = False
 
     has_resolve = False
@@ -205,7 +268,7 @@ def probe_environment(installation="", resolve_home=""):
         try:
             resolve_path = application_path(resolve_text)
             has_resolve = (resolve_path / "fusionscript.dll").is_file()
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError):
             has_resolve = False
 
     return {
@@ -215,6 +278,7 @@ def probe_environment(installation="", resolve_home=""):
         "hasResolve": has_resolve,
         "hasBundledModel": has_bundled_model,
         "bundledModelLabel": bundled_label,
+        "bundledModelError": bundled_issue,
         "modelApi": model_api.status(APP_DIR),
         "jobScriptExists": JOB_SCRIPT.is_file(),
     }
@@ -284,6 +348,9 @@ def validated_settings(values):
         raise ValueError(f"设置中的本地组件目录缺少语音识别运行环境。\n{runtime}")
     if not JOB_SCRIPT.is_file():
         raise ValueError(f"当前目录缺少剪辑程序。\n{JOB_SCRIPT}")
+    if not settings.get("model_api") and not settings.get("model_profile_file"):
+        if issue := bundled_error(Path(settings["installation"])):
+            raise ValueError(issue)
     if not settings["plan_only"] and not (Path(settings["resolve_home"]) / "fusionscript.dll").is_file():
         raise ValueError("请在运行环境中选择包含 fusionscript.dll 的 Resolve 安装目录。")
     if Path(settings["output_root"]).is_relative_to(settings["media_root"]):
@@ -345,8 +412,8 @@ def line_for(episode):
     number = episode.get("episode", episode.get("number", episode.get("episode_number", "")))
     try:
         name = f"第 {int(number)} 集"
-    except (TypeError, ValueError):
-        name = episode.get("label") or str(number)
+    except (TypeError, ValueError, OverflowError):
+        name = str(episode.get("label") or number)
     raw_state = episode.get("state", "queued")
     state = STATE_LABELS.get(raw_state, raw_state) if isinstance(raw_state, str) else STATE_LABELS["queued"]
     detail = episode.get("message") or episode.get("error") or episode.get("detail") or ""
@@ -974,12 +1041,42 @@ namespace AutoEditWinComp {
 """
 
 _WUC_LOCK = threading.RLock()
-_WUC_STATE = {"attempted": False, "module": None, "error": None}
+_WUC_STATE = {"attempted": False, "module": None, "error": None, "origin": None}
 _LOGGER = logging.getLogger(__name__)
 
 
+def _load_packaged_wuc():
+    """Use the exact bytes built for this host, or let the original compiler handle it."""
+    key = "runtime/AutoEditWinComp.dll"
+    path = APP_DIR / key
+    if not path.is_file():
+        return None
+    import hashlib
+
+    entry = read_json(APP_DIR / "主要文件校验.json").get(key)
+    if not isinstance(entry, dict) or not 0 < path.stat().st_size <= 1024 * 1024:
+        return None
+    data = path.read_bytes()
+    marker = "sha256:" + hashlib.sha256(_WUC_CS_SOURCE.encode("utf-8")).hexdigest()
+    if (entry.get("bytes") != len(data) or entry.get("sha256") != hashlib.sha256(data).hexdigest()
+            or marker.encode("ascii") not in data):
+        return None
+    from System.Reflection import Assembly
+
+    # Loading the checked bytes also avoids locking the portable DLL during an upgrade.
+    assembly = Assembly.Load(data)
+    if assembly.GetName().Name != "AutoEditWinComp":
+        raise ValueError("Unexpected Windows composition assembly")
+    import AutoEditWinComp  # type: ignore
+
+    if not (hasattr(AutoEditWinComp.NoRedirForm, "RestoreRedirectionBitmap")
+            and hasattr(AutoEditWinComp.AppBackdropTarget, "Sync")):
+        raise ValueError("Incomplete Windows composition bridge")
+    return AutoEditWinComp
+
+
 def _ensure_wuc_types():
-    """Compile in-memory C# Windows.UI.Composition bridge once using system .NET 4.8 + WinMetadata."""
+    """Load once, falling back to in-memory compilation with .NET 4.8 and WinMetadata."""
     if sys.platform != "win32":
         return None
     with _WUC_LOCK:
@@ -988,6 +1085,15 @@ def _ensure_wuc_types():
         _WUC_STATE["attempted"] = True
         try:
             import clr
+
+            try:
+                packaged = _load_packaged_wuc()
+            except Exception:
+                _LOGGER.debug("Packaged composition bridge unavailable, compiling locally", exc_info=True)
+                packaged = None
+            if packaged is not None:
+                _WUC_STATE.update(module=packaged, origin="packaged")
+                return packaged
 
             sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
             winmd_dir = sys_root / "System32" / "WinMetadata"
@@ -1042,7 +1148,7 @@ def _ensure_wuc_types():
 
             import AutoEditWinComp  # type: ignore
 
-            _WUC_STATE["module"] = AutoEditWinComp
+            _WUC_STATE.update(module=AutoEditWinComp, origin="compiled")
             return AutoEditWinComp
         except Exception as exc:
             _WUC_STATE["error"] = str(exc)
@@ -1774,6 +1880,7 @@ class DesktopApi:
 
     def __init__(self):
         self._lock = threading.RLock()
+        self._task_lock = None
         self._testing_model = False
         self._window = None
         self._allow_close = False
@@ -1790,12 +1897,11 @@ class DesktopApi:
         self._wuc_backdrop = _CompositionBackdrop()
         self._shadow_halo = _RoundedShadowHalo()
 
-        saved = read_json(SETTINGS_PATH)
-        self._preferences = normalize_preferences(saved, autofill_installation=True)
         self.process = None
         self._subtitle_workspace = None
         self._score_workspace = None
-        self._library_bridge = VirtualLibraryBridge(APP_DIR, self._preferences.get("installation"))
+        self._catalog_reads = 0
+        self._library_bridge = None
         self.job_dir = None
         self.cancel_requested = False
         self.close_when_finished = False
@@ -1806,6 +1912,22 @@ class DesktopApi:
         self.footer_notice = "每次运行会在输出目录创建独立的任务文件夹。"
         self.log_reader = IncrementalLogReader()
 
+        try:
+            self._load_preferences()
+        except OSError:
+            # Keep a usable window frame while the frontend offers to retry.
+            self._preferences = normalize_preferences()
+            self._saved_preferences = None
+            self._library_bridge = VirtualLibraryBridge(APP_DIR, "")
+
+    def _load_preferences(self):
+        saved, damaged = _read_preferences()
+        self._preferences = normalize_preferences(saved, autofill_installation=True)
+        if self._library_bridge is not None:
+            self._library_bridge.close()
+        self._library_bridge = VirtualLibraryBridge(APP_DIR, self._preferences.get("installation"))
+        if damaged is not None:
+            self.footer_notice = "界面设置文件已损坏。本次先用默认设置，更改设置时将备份原文件。"
         last_job = saved.get("last_job")
         if isinstance(last_job, str) and last_job:
             try:
@@ -1815,8 +1937,9 @@ class DesktopApi:
                     self.job_dir = previous
                     self.last_status = status
                     self.footer_notice = f"任务文件夹  {previous.name}"
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError, ValueError):
                 pass
+        self._saved_preferences = self._preference_snapshot()
 
     def attach_window(self, window):
         self._window = window
@@ -1874,7 +1997,7 @@ class DesktopApi:
 
         message = str(status.get("message") or ("完成任务设置后即可运行。" if raw_state == "idle" else ""))
         ratio = status.get("progress", 0)
-        progress = max(0.0, min(100.0, float(ratio))) if isinstance(ratio, (int, float)) else 0.0
+        progress = float(min(100, max(0, ratio))) if type(ratio) in (int, float) else 0.0
 
         raw_episodes = status.get("episodes")
         episodes = (
@@ -1908,15 +2031,40 @@ class DesktopApi:
             snapshot["log"] = self.log_reader.read_chunk(self.log_path, requested_offset=log_offset)
         return snapshot
 
-    def _persist_preferences(self, values=None):
-        if isinstance(values, dict):
-            self._preferences = normalize_preferences({**self._preferences, **values})
+    def _preference_snapshot(self):
         payload = dict(self._preferences)
         if self.job_dir is not None:
             payload["last_job"] = str(self.job_dir)
+        return payload
+
+    def _persist_preferences(self, values=None):
+        if self._saved_preferences is None:
+            return "尚未读到原有设置，请重试加载。原文件已保留。"
+        if isinstance(values, dict):
+            self._preferences = normalize_preferences({**self._preferences, **values})
+        current = self._preference_snapshot()
+        changes = {k: v for k, v in current.items() if self._saved_preferences.get(k) != v}
+        if not changes:
+            return ""
         try:
-            write_json(SETTINGS_PATH, payload)
-        except OSError as error:
+            # Settings are replaced atomically. Lock a stable, separate file.
+            with _desktop_lock("界面设置.lock", retries=15):
+                saved, damaged = _read_preferences()
+                if damaged is not None:
+                    backup = SETTINGS_PATH.with_name(f"{SETTINGS_PATH.stem}.损坏-{uuid4().hex}.bak")
+                    with backup.open("xb") as stream:
+                        stream.write(damaged)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                # Only overlay values this window actually changed. Keep other
+                # windows' newer edits and last task even after repeated saves.
+                payload = normalize_preferences({**self._preferences, **saved})
+                last = saved.get("last_job")
+                if isinstance(last, str) and _saved_path(last):
+                    payload["last_job"] = last
+                write_json(SETTINGS_PATH, {**payload, **changes})
+                self._saved_preferences = current
+        except (OSError, UnicodeError) as error:
             return f"无法保存界面设置。{error}"
         return ""
 
@@ -1930,6 +2078,11 @@ class DesktopApi:
 
     def get_initial_state(self):
         with self._lock:
+            if self._saved_preferences is None:
+                try:
+                    self._load_preferences()
+                except OSError as error:
+                    raise RuntimeError(f"暂时无法读取界面设置，请检查文件权限后重试。{error}") from error
             self.log_reader.reset()
             env = self._current_environment()
             return {
@@ -2058,8 +2211,31 @@ class DesktopApi:
 
     # === Job Execution, Recovery, Safe Stop & Polling ===
 
+    def _release_idle_lock(self):
+        if self._task_lock is not None and self.process is None and not self._subtitle_busy():
+            self._task_lock.close()
+            self._task_lock = None
+
+    @contextmanager
+    def _submission(self, acquire=True):
+        """Serialize starts across windows. Score has its own durable registration."""
+        if acquire and self._task_lock is None:
+            try:
+                self._task_lock = _desktop_lock("工作台提交.lock")
+            except OSError as error:
+                yield f"无法提交任务。请确认其他工作台窗口没有正在运行的任务，且数据目录可写。{error}"
+                return
+        try:
+            yield ""
+        finally:
+            self._release_idle_lock()
+
     def start_job(self, values):
-        with self._lock:
+        with self._lock, self._submission() as blocked:
+            if blocked:
+                return {"ok": False, "error": blocked}
+            if self._catalog_reads:
+                return {"ok": False, "error": "正在核对达芬奇时间线，请稍后再开始剪辑。"}
             if self._testing_model:
                 return {"ok": False, "error": "正在测试模型连接，请稍后再开始剪辑。"}
             if self._allow_close or self.close_when_finished:
@@ -2072,8 +2248,9 @@ class DesktopApi:
                     "error": "当前已有剪辑任务正在运行。",
                     "environment": self._current_environment(),
                 }
-            if self._request_score("status")["busy"]:
-                return {"ok": False, "error": "自动配乐音效任务正在运行，请等它结束后再开始剪辑。"}
+            score = self._request_score("status")
+            if score["busy"]:
+                return {"ok": False, "error": score.get("error") or "自动配乐音效任务正在运行，请等它结束后再开始剪辑。"}
             self._persist_preferences(values)
             env = self._current_environment()
             try:
@@ -2106,7 +2283,11 @@ class DesktopApi:
             }
 
     def resume_job(self, values):
-        with self._lock:
+        with self._lock, self._submission() as blocked:
+            if blocked:
+                return {"ok": False, "error": blocked}
+            if self._catalog_reads:
+                return {"ok": False, "error": "正在核对达芬奇时间线，请稍后再继续剪辑。"}
             if self._testing_model:
                 return {"ok": False, "error": "正在测试模型连接，请稍后再继续剪辑。"}
             if self._allow_close or self.close_when_finished:
@@ -2119,8 +2300,9 @@ class DesktopApi:
                     "error": "当前已有剪辑任务正在运行。",
                     "environment": self._current_environment(),
                 }
-            if self._request_score("status")["busy"]:
-                return {"ok": False, "error": "自动配乐音效任务正在运行，请等它结束后再继续剪辑。"}
+            score = self._request_score("status")
+            if score["busy"]:
+                return {"ok": False, "error": score.get("error") or "自动配乐音效任务正在运行，请等它结束后再继续剪辑。"}
             if isinstance(values, dict):
                 self._persist_preferences(values)
             env = self._current_environment()
@@ -2174,9 +2356,12 @@ class DesktopApi:
 
         child_args = [
             str(runtime),
+            "-E",
+            "-s",
             "-B",
             "-X",
             "utf8",
+            "-u",
             str(JOB_SCRIPT),
             "--settings",
             str(job_dir / SNAPSHOT_PATH),
@@ -2191,7 +2376,6 @@ class DesktopApi:
             child = subprocess.Popen(
                 child_args,
                 cwd=APP_DIR,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"},
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -2254,6 +2438,7 @@ class DesktopApi:
                         self.last_status = status
                 else:
                     self.process = None
+                    self._release_idle_lock()
                     self.cancel_requested = False
                     self.waiting_for_resume_status = False
                     if status.get("state") not in FINAL_STATES:
@@ -2838,11 +3023,43 @@ class DesktopApi:
         client = self._subtitle_workspace
         return bool(client and client.busy and client.process and client.process.poll() is None)
 
+    def _subtitle_client(self):
+        if self._subtitle_workspace is None:
+            app_path = str(APP_DIR)
+            if app_path not in sys.path:
+                sys.path.insert(0, app_path)
+            from engine.subtitle_workspace import SubtitleWorkspace
+            self._subtitle_workspace = SubtitleWorkspace(APP_DIR)
+        return self._subtitle_workspace
+
+    def _shared_score_context(self, component, home, refresh):
+        with self._lock:
+            if self._allow_close or self.close_when_finished:
+                raise RuntimeError("工作台正在关闭。")
+            client = self._subtitle_client()
+        result = client.request("score_context", {"refresh": refresh}, str(component), str(home))
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error") or "无法读取达芬奇时间线。")
+        return result["data"]
+
+    def _finish_catalog_read(self):
+        with self._lock:
+            self._catalog_reads -= 1
+            if self._allow_close and not self._catalog_reads and self._subtitle_workspace:
+                self._subtitle_workspace.close()
+
     @staticmethod
     def _score_error(message, activity=None):
         activity = activity or {}
         return {"ok": False, "error": message, "busy": bool(activity.get("busy")),
-                "active_job_id": activity.get("active_job_id")}
+                "active_job_id": activity.get("active_job_id"),
+                **({"status_unknown": True} if activity.get("status_unknown") else {})}
+
+    def _score_needs_stop(self):
+        status = self._request_score("status")
+        # Never offer to cancel a process we could not identify. Closing this
+        # idle window leaves any independently running worker untouched.
+        return status["busy"] and not (status.get("status_unknown") and not status.get("active_job_id"))
 
     def _request_score(self, action, payload=None, installation="", resolve_home=""):
         try:
@@ -2853,12 +3070,14 @@ class DesktopApi:
                         sys.path.insert(0, app_path)
                     from engine.score_workspace import ScoreWorkspace
                     self._score_workspace = ScoreWorkspace(APP_DIR)
+                    if (APP_DIR / "subtitle_kit/app/resolve_kit/service.py").is_file():
+                        self._score_workspace.context_reader = self._shared_score_context
                 workspace = self._score_workspace
             return workspace.request(action, payload, installation, resolve_home)
         except ImportError:
             return self._score_error("自动配乐音效组件缺失，请完整合入当前更新包。")
         except (OSError, TypeError, ValueError, RuntimeError) as error:
-            return self._score_error(str(error))
+            return self._score_error(str(error), {"busy": True, "status_unknown": True})
 
     def score_workspace_request(self, action, payload=None):
         with self._lock:
@@ -2880,11 +3099,20 @@ class DesktopApi:
             installation = (installation or "").strip().strip('"').strip() or default_installation()
             resolve_home = (resolve_home or "").strip().strip('"').strip() or default_resolve_home()
             if action == "start":
+                if self._catalog_reads:
+                    return self._score_error("正在核对达芬奇时间线，请稍后再开始配乐音效。")
                 if self._testing_model:
                     return self._score_error("正在测试模型连接，请稍后再开始配乐音效。", self._request_score("status"))
-                return self._request_score(action, options, installation, resolve_home)
+                with self._submission() as blocked:
+                    if blocked:
+                        return self._score_error(blocked)
+                    return self._request_score(action, options, installation, resolve_home)
+            self._catalog_reads += 1
         # Resolve context can wait on a subprocess. Keep the host responsive to other views and window controls.
-        return self._request_score(action, options, installation, resolve_home)
+        try:
+            return self._request_score(action, options, installation, resolve_home)
+        finally:
+            self._finish_catalog_read()
 
     def virtual_library_request(self, action, payload=None):
         if self._allow_close or self.close_when_finished:
@@ -2893,39 +3121,46 @@ class DesktopApi:
         return self._library_bridge.request(action, payload, self._window, self._run_on_ui_thread)
 
     def subtitle_workspace(self, action, payload=None):
-        actions = {"overview", "parse_script", "start", "poll", "recent", "commit", "retry", "cancel",
-                   "cues", "save_cue", "adjust_tail", "thumb"}
+        browsing = {"overview", "timeline_details", "parse_script"}
+        writes = {"start", "commit", "retry", "adjust_tail"}
+        actions = browsing | writes | {"poll", "recent", "cancel", "cues", "save_cue", "thumb"}
         if action not in actions or (payload is not None and not isinstance(payload, dict)):
             return {"ok": False, "busy": self._subtitle_busy(), "error": "字幕尾帧操作参数无效。"}
-        with self._lock:
+        with self._lock, self._submission(action in writes) as blocked:
+            if blocked:
+                return {"ok": False, "busy": self._subtitle_busy(), "error": blocked}
             if self._allow_close or self.close_when_finished:
                 return {"ok": False, "busy": self._subtitle_busy(), "error": "工作台正在关闭。"}
-            if action in {"overview", "parse_script", "start", "commit", "retry", "adjust_tail"}:
+            if action in browsing or action in writes:
+                if self._catalog_reads and action not in browsing:
+                    return {"ok": False, "busy": False, "error": "正在核对达芬奇时间线，请稍后再提交。"}
                 if self.process is not None:
                     return {"ok": False, "busy": False, "error": "请等当前剪辑任务结束后再使用达芬奇。"}
-                if self._request_score("status")["busy"]:
+                score = self._request_score("status")
+                if score["busy"]:
                     return {"ok": False, "busy": self._subtitle_busy(),
-                            "error": "请等自动配乐音效任务结束后再使用达芬奇。"}
+                            "error": score.get("error") or "请等自动配乐音效任务结束后再使用达芬奇。"}
             try:
-                if self._subtitle_workspace is None:
-                    app_path = str(APP_DIR)
-                    if app_path not in sys.path:
-                        sys.path.insert(0, app_path)
-                    from engine.subtitle_workspace import SubtitleWorkspace
-                    self._subtitle_workspace = SubtitleWorkspace(APP_DIR)
-                return self._subtitle_workspace.request(
-                    action, payload or {}, self._preferences.get("installation"),
-                    self._preferences.get("resolve_home"),
-                )
+                client = self._subtitle_client()
+                args = action, payload or {}, self._preferences.get("installation"), self._preferences.get("resolve_home")
+                if action not in browsing:
+                    return client.request(*args)
+                self._catalog_reads += 1
             except (OSError, ValueError, RuntimeError, ImportError) as error:
                 return {"ok": False, "busy": self._subtitle_busy(), "error": str(error)}
+        try:
+            return client.request(*args)
+        except (OSError, ValueError, RuntimeError, ImportError) as error:
+            return {"ok": False, "busy": self._subtitle_busy(), "error": str(error)}
+        finally:
+            self._finish_catalog_read()
 
     def window_request_close(self, values=None):
         with self._lock:
             if self._allow_close:
                 return {"ok": True, "needsConfirm": False}
             if (self.close_when_finished or self.process is not None or self._subtitle_busy()
-                    or self._request_score("status")["busy"]):
+                    or self._score_needs_stop()):
                 if isinstance(values, dict):
                     self._persist_preferences(values)
                 if self.close_when_finished:
@@ -2997,8 +3232,9 @@ class DesktopApi:
             self._allow_close = True
             self.close_when_finished = False
             self._library_bridge.close()
-            if self._subtitle_workspace:
+            if self._subtitle_workspace and not self._catalog_reads:
                 self._subtitle_workspace.close()
+            self._release_idle_lock()
             self._persist_preferences(values)
             window = self._window
         if window is not None:
@@ -3017,13 +3253,14 @@ class DesktopApi:
                 return True
             if self.close_when_finished:
                 return False
-            busy = self.process is not None or self._subtitle_busy() or self._request_score("status")["busy"]
+            busy = self.process is not None or self._subtitle_busy() or self._score_needs_stop()
             window = self._window
             if not busy:
                 self._allow_close = True
                 self._library_bridge.close()
-                if self._subtitle_workspace:
+                if self._subtitle_workspace and not self._catalog_reads:
                     self._subtitle_workspace.close()
+                self._release_idle_lock()
                 self._persist_preferences()
                 return True
         if window is not None:
@@ -3036,24 +3273,103 @@ class DesktopApi:
         return False
 
 
-def run_startup_check():
-    import webview  # noqa: F401
+def _check_ui_files():
+    """Check the entry page's actual Vite assets. Older updates can leave stale files beside them."""
+    import hashlib
+    from html.parser import HTMLParser
+    from urllib.parse import unquote, urlsplit
+
+    class Entry(HTMLParser):
+        def handle_starttag(self, tag, attrs):
+            data = dict(attrs)
+            if tag == "script" and "src" in data:
+                scripts.append(data["src"])
+            if tag == "link" and data.get("rel") in ("stylesheet", "modulepreload"):
+                links.append(data.get("href"))
 
     index_html = UI_DIST / "index.html"
     if not index_html.is_file():
         raise FileNotFoundError(f"缺少前端页面文件：{index_html}")
-    assets_dir = UI_DIST / "assets"
-    if not assets_dir.is_dir() or not any(assets_dir.iterdir()):
-        raise FileNotFoundError(f"缺少前端静态资源目录：{assets_dir}")
+    inventory_path = APP_DIR / "主要文件校验.json"
+    inventory = read_json(inventory_path) if inventory_path.exists() else None
+    base = UI_DIST.resolve()
+
+    def verify(asset):
+        if inventory is None:
+            return
+        key = "ui_dist/" + asset.relative_to(base).as_posix()
+        row = inventory.get(key)
+        if (not isinstance(row, dict) or row.get("bytes") != asset.stat().st_size
+                or row.get("sha256") != hashlib.sha256(asset.read_bytes()).hexdigest()):
+            raise ValueError(f"界面文件与本版校验清单不一致：{asset.name}")
+
+    verify(index_html.resolve())
+    scripts, links = [], []
+    entry = Entry()
+    entry.feed(index_html.read_text(encoding="utf-8-sig"))
+    entry.close()
+    if not scripts:
+        raise ValueError("工作台页面缺少入口脚本。")
+    for reference in scripts + links:
+        parsed = urlsplit(reference or "")
+        relative = Path(unquote(parsed.path))
+        if parsed.scheme or parsed.netloc or relative.anchor or ".." in relative.parts:
+            raise ValueError("工作台页面包含无效资源路径。")
+        asset = (base / relative).resolve()
+        if not asset.is_relative_to(base):
+            raise ValueError("工作台页面包含无效资源路径。")
+        if not asset.is_file() or not asset.stat().st_size:
+            raise FileNotFoundError(f"缺失或损坏的界面资源：{asset.name}")
+        verify(asset)
     if not JOB_SCRIPT.is_file():
         raise FileNotFoundError(f"缺少剪辑程序：{JOB_SCRIPT}")
-    _ = default_installation()
-    _ = default_resolve_home()
-    _ = normalize_preferences(read_json(SETTINGS_PATH), autofill_installation=True)
+    return index_html
+
+
+def _prepare_webview_environment():
+    if sys.platform == "win32":
+        # WebView reads py2app's macOS override at import time. A stale
+        # value on Windows can break startup before a window even exists.
+        os.environ.pop("RESOURCEPATH", None)
+
+
+def _ui_entry_path(index_html):
+    # BottleServer treats '#' in an absolute directory name as a URL fragment
+    # before selecting its web root. Resolve ui_dist relative to this entry script.
+    return index_html.relative_to(APP_DIR).as_posix()
+
+
+def run_startup_check():
+    import webview  # noqa: F401
+
+    _check_ui_files()
+    api = DesktopApi()
+    try:
+        api.get_initial_state()
+    finally:
+        api._library_bridge.close()
     return 0
 
 
+def run_webview_check():
+    """Verify the packaged React page and WebView2 bridge without a visible window."""
+    _prepare_webview_environment()
+    from engine import webview2_runtime, workbench_check
+
+    if sys.platform != "win32" or not webview2_runtime.runtime_version():
+        return 1
+    index_html = _ui_entry_path(_check_ui_files())
+    _set_per_monitor_dpi_awareness()
+    _install_noredir_browser_form()
+    api = DesktopApi()
+    try:
+        return 0 if workbench_check.check(index_html, api) else 1
+    finally:
+        api._library_bridge.close()
+
+
 def main(*, check_startup=False):
+    _prepare_webview_environment()
     if check_startup:
         return run_startup_check()
 
@@ -3071,6 +3387,12 @@ def main(*, check_startup=False):
                 __file__, restarted=sys.argv[1:] == [webview2_runtime.RESTART_FLAG]
             ):
                 return 0
+            try:
+                index_html = _check_ui_files()
+            except (OSError, RuntimeError, ValueError) as error:
+                raise webview2_runtime.SetupError(
+                    f"{error}\n请将本版更新包完整合入工作台目录，保留原来的任务和设置后再试。"
+                ) from error
             from webview.platforms import winforms
             if not winforms.is_chromium:
                 raise webview2_runtime.SetupError(
@@ -3079,15 +3401,13 @@ def main(*, check_startup=False):
                 )
         except Exception as error:
             return webview2_runtime.startup_error(error)
+    else:
+        index_html = _check_ui_files()
 
     import webview
     from webview.dom import DOMEventHandler
 
     _install_noredir_browser_form()
-
-    index_html = UI_DIST / "index.html"
-    if not index_html.is_file():
-        raise FileNotFoundError(f"缺少前端界面资源：{index_html}")
 
     api = DesktopApi()
     initial_theme = api._preferences.get("ui_theme", DEFAULT_THEME)
@@ -3095,7 +3415,7 @@ def main(*, check_startup=False):
 
     window = webview.create_window(
         APP_TITLE,
-        url=str(index_html),
+        url=_ui_entry_path(index_html),
         js_api=api,
         width=DEFAULT_WINDOW_SIZE[0],
         height=DEFAULT_WINDOW_SIZE[1],
@@ -3136,4 +3456,6 @@ def main(*, check_startup=False):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--check-ui"]:
+        raise SystemExit(run_webview_check())
     raise SystemExit(main(check_startup=sys.argv[1:] == ["--check-startup"]))

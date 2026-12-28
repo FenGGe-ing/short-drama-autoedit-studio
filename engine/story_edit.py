@@ -8,10 +8,11 @@ from pathlib import Path
 import re
 import subprocess
 
-from local_evidence import clean, model_can_use_gpu, save, task_model
+from local_evidence import clean, is_api, model_can_use_gpu, save, task_model
 from picture_join import hard_cuts, native_range, replacement, seam, silent_windows
 import shot_review as review
 import shot_cache
+import reaction_cache
 
 
 def story_beats(lines,cues):
@@ -399,7 +400,7 @@ def compare_bridge(request, job, row, windows, action):
         json_schema=dict(name='object_continuity',strict=True,schema=schema))))
 
 
-def compare(request,job,original,overlay,beat,incoming,outgoing):
+def _picture_payload(job,original,overlay,beat,incoming,outgoing):
     from PIL import Image,ImageDraw
     length=overlay['record_length_frames']/25
     a=original['source_in_s']+overlay['record_start_s']-original['record_start_s']
@@ -454,10 +455,18 @@ def compare(request,job,original,overlay,beat,incoming,outgoing):
                 note=dict(type='string',minLength=1,maxLength=shot_cache.PICTURE_NOTE_LIMIT),
                 choice=dict(type='string',enum=['reaction','detail','keep']))
     schema=dict(type='object',additionalProperties=False,required=list(fields),properties=fields)
-    return shot_cache.answer(request,job,dict(messages=[dict(role='user',content=[
+    return dict(messages=[dict(role='user',content=[
         dict(type='text',text=prompt),dict(type='image_url',image_url=dict(url='data:image/jpeg;base64,'+base64.b64encode(buf.getvalue()).decode()))])],
         temperature=0,max_tokens=480,response_format=dict(type='json_schema',json_schema=dict(name='picture_cutaway',strict=True,schema=schema)),
-        chat_template_kwargs=dict(enable_thinking=False)))
+        chat_template_kwargs=dict(enable_thinking=False))
+
+
+def compare(request,job,original,overlay,beat,incoming,outgoing):
+    return shot_cache.answer(request,job,_picture_payload(job,original,overlay,beat,incoming,outgoing))
+
+
+def _reusable_picture(verdict,beat):
+    return verdict['choice']=='keep' or (not review.evidence_reason(verdict,beat) and _grounded_picture(verdict,beat))
 
 
 def _grounded_picture(verdict,beat):
@@ -581,8 +590,19 @@ def compose_picture(job,work,rows,groups,cuts,cues,beats,report):
     by_path={row['path']:row for row in rows}
     identities={row['path']:row.get('hash') or (row.get('picture_evidence') or {}).get('_source_key')
                 for row in rows}
+    profile=job.get('model_profile')
+    local=bool(profile) and not is_api(profile)
     with ExitStack() as stack:
         request=model=None
+        opening=False
+        def open_request():
+            nonlocal request,opening
+            if request is None:
+                opening=True
+                request=open_story_model(stack,shot_cache.decision_job(job),work)
+                opening=False
+            return request
+
         while queue or retries or backup:
             item=queue.popleft() if queue else retries.popleft() if retries else backup.popleft()
             index,parts,beat,mode,incoming,outgoing,joins=item
@@ -602,18 +622,22 @@ def compose_picture(job,work,rows,groups,cuts,cues,beats,report):
             try:
                 if model is None:
                     model=model_identity(Path(job['model_root']),job.get('model_profile'),job=job)
-                reference=(beat.get('listener') or {}).get('path')
-                key=json.dumps([9,shot_cache.PICTURE_NOTE_LIMIT,model,identities[clip['path']],identities[cuts[index]['path']],identities.get(reference),
-                                cuts[index],clip,incoming,outgoing,beat],sort_keys=True,ensure_ascii=False)
-                cache=work/('reaction_'+hashlib.sha256(key.encode()).hexdigest()[:20]+'.json')
-                verdict=shot_cache.restore(cache,work,job.get('model_profile'),shot_cache.picture)
-                if verdict is None:
-                    if request is None:
-                        request=open_story_model(stack,shot_cache.decision_job(job),work)
-                    verdict=compare(request,job,cuts[index],clip,beat,incoming,outgoing)
-                    if isinstance(verdict,dict) and shot_cache.picture(verdict):
-                        if not review.evidence_reason(verdict,beat) or verdict['choice']=='keep':
-                            shot_cache.store(cache,verdict,shot_cache.picture)
+                if local:
+                    inputs=(cuts[index],clip,beat,incoming,outgoing)
+                    verdict=reaction_cache.decide(job,work,by_path,model,inputs,_picture_payload,
+                                                  open_request,_reusable_picture,report)
+                else:
+                    # Preserve existing per-job API receipts and authorization checks.
+                    reference=(beat.get('listener') or {}).get('path')
+                    key=json.dumps([9,shot_cache.PICTURE_NOTE_LIMIT,model,identities[clip['path']],identities[cuts[index]['path']],identities.get(reference),
+                                    cuts[index],clip,incoming,outgoing,beat],sort_keys=True,ensure_ascii=False)
+                    cache=work/('reaction_'+hashlib.sha256(key.encode()).hexdigest()[:20]+'.json')
+                    verdict=shot_cache.restore(cache,work,profile,shot_cache.picture)
+                    if verdict is None:
+                        verdict=compare(open_request(),job,cuts[index],clip,beat,incoming,outgoing)
+                        if isinstance(verdict,dict) and shot_cache.picture(verdict):
+                            if not review.evidence_reason(verdict,beat) or verdict['choice']=='keep':
+                                shot_cache.store(cache,verdict,shot_cache.picture)
                 if (not isinstance(verdict,dict) or not all(isinstance(v,str) for v in verdict.values())
                         or set(verdict)!={'original','subject','cause','entry','exit','note','choice',
                                           'axis','reference','lips','reveal','visible_text','timing'}):
@@ -647,7 +671,9 @@ def compose_picture(job,work,rows,groups,cuts,cues,beats,report):
                     from native.state import check_cancel
                     check_cancel(job,work)
                 report['warnings'].append('候选画面未核实，沿用同期镜头：'+str(exc))
-                if request is None:
+                # A local board can fail before the lazy client is needed.
+                # Preserve the remaining candidates unless the client itself failed.
+                if request is None and (not local or model is None or opening):
                     break
     chosen={}
     occupied={(c['path'],*native_range(c,by_path[c['path']])) for c in (*dialogue,*cuts)}

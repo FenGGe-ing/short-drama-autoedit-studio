@@ -1,9 +1,10 @@
 import type { AnalysisMode } from "./types";
 
-export type ScoreTimeline = { id: string; name: string };
+export type ScoreTimeline = { id: string; name: string; episode?: number | null; kit_output?: boolean };
 
 export interface ScoreContext {
   project_id: string | null;
+  catalog_revision?: string;
   project_name: string | null;
   current_timeline: string | null;
   timelines: ScoreTimeline[];
@@ -64,6 +65,7 @@ interface ScoreActions {
 }
 
 type ScorePayload = {
+  refresh?: boolean;
   installation?: string;
   resolve_home?: string;
   project_id?: string;
@@ -82,7 +84,7 @@ type ScorePayload = {
   after?: number;
 };
 
-export type ScoreResponse<T> = { busy: boolean; active_job_id: string | null } & (
+export type ScoreResponse<T> = { busy: boolean; active_job_id: string | null; status_unknown?: boolean } & (
   { ok: true; data: T } | { ok: false; error: string }
 );
 

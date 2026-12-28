@@ -1,10 +1,11 @@
 import React, { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { toast } from "@/components/liquid-glass/glass-toast";
-import { bridge, UI_VERSION, waitForBridge } from "@/lib/bridge";
+import { bridge, isDesktopHost, UI_VERSION, waitForBridge } from "@/lib/bridge";
 import { apiSaveError, modelBlockReason, publicModelApi, redactModelText, sameModelTarget } from "@/lib/modelApi";
 import { SCRIPT_FORMAT_ERROR, SCRIPT_PATH_EVENT, validScriptPath, type ScriptField } from "@/lib/workspaceScript";
 import { flushScriptWrites } from "./workspaceScript";
+import { useTaskActivity } from "./taskActivity";
 import { applyStudioTheme } from "@/lib/studioTheme";
 import { basenameFromPath } from "@/lib/utils";
 import {
@@ -118,8 +119,8 @@ function inferValidationField(errorText?: string): keyof FormValues | null {
   if (!errorText) return null;
   if (errorText.includes("集数")) return "episode_selection";
   if (errorText.includes("剧本")) return "script";
-  if (errorText.includes("分集素材目录")) return "media_root";
   if (errorText.includes("输出目录") || errorText.includes("之外的位置保存任务")) return "output_root";
+  if (errorText.includes("分集素材目录")) return "media_root";
   if (errorText.includes("Resolve") || errorText.includes("fusionscript.dll")) return "resolve_home";
   if (errorText.includes("本地组件目录") || errorText.includes("语音识别运行环境")) return "installation";
   if (errorText.includes("字幕模板")) return "subtitle_template";
@@ -133,6 +134,9 @@ function inferValidationField(errorText?: string): keyof FormValues | null {
 
 interface AppContextValue {
   ready: boolean;
+  bootError: string;
+  retryBoot: () => void;
+  activity: ReturnType<typeof useTaskActivity>;
   version: string;
   activeView: NavView;
   setActiveView: (view: NavView) => void;
@@ -190,7 +194,11 @@ const DEFAULT_ENV: EnvironmentStatus = {
 };
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
+  const activity = useTaskActivity();
+  const { submit, maySend } = activity;
   const [ready, setReady] = useState(false);
+  const [bootError, setBootError] = useState("");
+  const [bootAttempt, setBootAttempt] = useState(0);
   const [version, setVersion] = useState(UI_VERSION);
   const [activeView, setCurrentView] = useState<NavView>("new-job");
   const [values, setValues] = useState<FormValues>(DEFAULT_FORM_VALUES);
@@ -234,6 +242,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const preferenceWritesRef = useRef(Promise.resolve());
   const runtimeEpochRef = useRef(0);
   const initializedRef = useRef(false);
+  const previewRef = useRef(false);
   const earlyEdits = useRef(new Set<keyof FormValues>());
   const saveWarningShown = useRef(false);
   const envReqSeqRef = useRef(0);
@@ -278,11 +287,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     applyStudioTheme(values.ui_theme);
   }, [values.ui_theme]);
 
+  const settingsLoaded = useCallback(() => initializedRef.current && !(previewRef.current && isDesktopHost()), []);
   const queuePreferenceWrite = useCallback((mode?: ThemeMode, persist = true) => {
     preferenceWritesRef.current = preferenceWritesRef.current.then(async () => {
-      if (mode && mode !== valuesRef.current.ui_theme) return;
+      if (!settingsLoaded() || (mode && mode !== valuesRef.current.ui_theme)) return;
       if (mode) await bridge.window_set_theme(mode);
-      if (!persist || (mode && mode !== valuesRef.current.ui_theme)) return;
+      if (!persist || !settingsLoaded() || (mode && mode !== valuesRef.current.ui_theme)) return;
 
       const seq = ++envReqSeqRef.current;
       const result = await bridge.save_preferences(valuesRef.current);
@@ -295,7 +305,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         toast.warning("界面设置未能保存", { description: "请检查便携目录的写入权限和工作台连接。下次更改设置时将重试。" });
       }
     });
-  }, [applyEnvironment]);
+  }, [applyEnvironment, settingsLoaded]);
 
   const applyRuntimeSnapshot = useCallback(({ log, ...snapshot }: RuntimeSnapshot) => {
     const safe = {
@@ -317,14 +327,38 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Boot sequence: wait for pywebview bridge and load persisted preferences + runtime state
+  const retryBoot = useCallback(() => {
+    initializedRef.current = false;
+    cancelPendingSave();
+    setReady(false);
+    setBootError("");
+    setBootAttempt(attempt => attempt + 1);
+  }, [cancelPendingSave]);
+
   useEffect(() => {
     let cancelled = false;
+    const reconnect = () => {
+      if (typeof window.pywebview?.api?.get_initial_state !== "function") return;
+      cancelled = true;
+      retryBoot();
+    };
     (async () => {
-      await waitForBridge();
       try {
+        const desktop = await waitForBridge();
+        if (cancelled) return;
+        if (!desktop) {
+          window.addEventListener("pywebviewready", reconnect);
+          if (isDesktopHost()) {
+            if (typeof window.pywebview?.api?.get_initial_state === "function") return reconnect();
+            throw new Error("工作台连接尚未就绪。");
+          }
+        }
         const state = await bridge.get_initial_state();
         if (cancelled) return;
+        if (!state?.preferences || typeof state.preferences !== "object" || Array.isArray(state.preferences)) {
+          throw new Error("未能读取已保存的设置。");
+        }
+        if (state.runtime) applyRuntimeSnapshot(state.runtime);
         // Do not round-trip unknown host fields in preferences or task payloads.
         const mergedPrefs = { ...DEFAULT_FORM_VALUES };
         for (const key of Object.keys(mergedPrefs) as (keyof FormValues)[]) {
@@ -342,29 +376,26 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
           hasCustomModel: mergedPrefs.model_profile_file.trim().length > 0,
         });
         setIsMaximized(Boolean(state.windowState?.isMaximized));
+        previewRef.current = !desktop;
+        initializedRef.current = true;
+        setReady(true);
         queuePreferenceWrite(mergedPrefs.ui_theme, earlyEdits.current.size > 0);
         earlyEdits.current.clear();
-        if (state.runtime) {
-          applyRuntimeSnapshot(state.runtime);
-        }
       } catch (error) {
         if (!cancelled) {
+          setBootError("工作台初始化失败，已暂停自动保存和新任务。");
           toast.error("初始化界面状态失败", {
-            description: error instanceof Error ? error.message : String(error),
+            description: redactModelText(error instanceof Error ? error.message : String(error)),
           });
-        }
-      } finally {
-        if (!cancelled) {
-          initializedRef.current = true;
-          setReady(true);
         }
       }
     })();
     return () => {
       cancelled = true;
+      window.removeEventListener("pywebviewready", reconnect);
       cancelPendingSave();
     };
-  }, [applyEnvironment, applyRuntimeSnapshot, queuePreferenceWrite, cancelPendingSave]);
+  }, [applyEnvironment, applyRuntimeSnapshot, queuePreferenceWrite, cancelPendingSave, bootAttempt, retryBoot]);
 
   const scheduleSave = useCallback(() => {
     if (!initializedRef.current) return;
@@ -388,6 +419,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   );
 
   const saveModelApi = useCallback(async (payload: ModelApiPayload) => {
+    if (!settingsLoaded()) return "请先重新连接工作台并读取设置。";
     if (savingApiRef.current || checkingModel.current || runtimeRef.current.busy) return "请等当前操作结束后再保存。";
     savingApiRef.current = true;
     setModelApiSaving(true);
@@ -413,12 +445,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       savingApiRef.current = false;
       setModelApiSaving(false);
     }
-  }, [setField]);
+  }, [setField, settingsLoaded]);
 
   // Task payloads carry no API credentials. Reject a changed service before
   // passing any script or media paths to a worker that reads saved settings.
   const verifyTaskModel = useCallback(async () => {
-    if (!initializedRef.current || dirtyApiRef.current || savingApiRef.current || checkingModel.current) {
+    if (!settingsLoaded() || dirtyApiRef.current || savingApiRef.current || checkingModel.current) {
       throw new Error("请先完成模型设置，再开始任务。");
     }
     const expected = environment.modelApi;
@@ -442,8 +474,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
       throw new Error("模型设置已变化或无法确认，任务未启动。请到「环境与高级」重新配置服务或清除密钥。");
     }
-    if (dirtyApiRef.current || values !== valuesRef.current) throw new Error("任务设置已变化，请核对后重新开始。");
-  }, [environment.modelApi]);
+    if (!settingsLoaded() || dirtyApiRef.current || values !== valuesRef.current) throw new Error("任务设置已变化，请核对后重新开始。");
+  }, [environment.modelApi, settingsLoaded]);
 
   const toggleTheme = useCallback(() => {
     cancelPendingSave();
@@ -699,14 +731,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     [setField]
   );
 
-  const startJob = useCallback(async () => {
-    if (!initializedRef.current || savingApiRef.current || modelApiDirty || checkingModel.current) return;
+  const startJob = useCallback(() => submit("edit", async () => {
+    if (!settingsLoaded() || runtimeRef.current.busy || savingApiRef.current || modelApiDirty || checkingModel.current) return;
     try {
       await verifyTaskModel();
     } catch (error) {
       toast.error("无法开始剪辑", { description: error instanceof Error ? error.message : "请检查模型设置。" });
       return;
     }
+    if (!maySend() || runtimeRef.current.busy) return;
     cancelPendingSave();
     const seq = ++envReqSeqRef.current;
     try {
@@ -746,9 +779,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         description: error instanceof Error ? error.message : String(error),
       });
     }
-  }, [applyEnvironment, applyRuntimeSnapshot, cancelPendingSave, modelApiDirty, setActiveView, verifyTaskModel]);
+  }), [submit, maySend, settingsLoaded, applyEnvironment, applyRuntimeSnapshot, cancelPendingSave, modelApiDirty, setActiveView, verifyTaskModel]);
 
-  const resumeJob = useCallback(async () => {
+  const resumeJob = useCallback(() => submit("resume", async () => {
+    if (!settingsLoaded() || runtimeRef.current.busy) return;
     if (savingApiRef.current || modelApiDirty || checkingModel.current) return;
     cancelPendingSave();
     const seq = ++envReqSeqRef.current;
@@ -773,7 +807,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         description: error instanceof Error ? error.message : String(error),
       });
     }
-  }, [applyEnvironment, applyRuntimeSnapshot, cancelPendingSave, modelApiDirty, setActiveView]);
+  }), [submit, applyEnvironment, applyRuntimeSnapshot, cancelPendingSave, modelApiDirty, setActiveView, settingsLoaded]);
 
   const requestStop = useCallback(async () => {
     try {
@@ -795,7 +829,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }
   }, [applyRuntimeSnapshot]);
 
-  const loadExistingTask = useCallback(async () => {
+  const loadExistingTask = useCallback(() => submit("load", async () => {
+    if (!settingsLoaded() || runtimeRef.current.busy) return;
     if (savingApiRef.current || modelApiDirty) {
       toast.warning("请先完成模型设置，再载入任务。");
       return;
@@ -821,7 +856,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         description: error instanceof Error ? error.message : String(error),
       });
     }
-  }, [applyRuntimeSnapshot, modelApiDirty, setActiveView]);
+  }), [submit, applyRuntimeSnapshot, modelApiDirty, setActiveView, settingsLoaded]);
 
   const openFolder = useCallback(async () => {
     const result = await bridge.open_folder();
@@ -870,7 +905,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     cancelPendingSave();
     await flushScriptWrites();
     // The host merges partial preferences. Never overwrite unread fields with UI defaults.
-    const values = initializedRef.current ? valuesRef.current :
+    const values = settingsLoaded() ? valuesRef.current :
       Object.fromEntries([...earlyEdits.current].map(key => [key, valuesRef.current[key]]));
     const result = await bridge.window_request_close(values);
     if (result.needsConfirm) {
@@ -878,7 +913,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     } else if (result.alreadyStopping) {
       toast.info("正在等待当前步骤安全停止后自动关闭窗口");
     }
-  }, [cancelPendingSave]);
+  }, [cancelPendingSave, settingsLoaded]);
 
   const confirmStopAndClose = useCallback(async () => {
     setCloseDialogOpen(false);
@@ -907,6 +942,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const value = useMemo<AppContextValue>(
     () => ({
       ready,
+      bootError,
+      retryBoot,
+      activity,
       version,
       activeView,
       setActiveView,
@@ -952,6 +990,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       ready,
+      bootError,
+      retryBoot,
+      activity,
       version,
       activeView,
       setActiveView,

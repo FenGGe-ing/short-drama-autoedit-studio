@@ -10,10 +10,11 @@ import subprocess
 import tempfile
 
 if __package__:
-    from . import build_release as release, build_ui_update as ui
+    from . import build_release as release, build_ui_update as ui, wuc_build
 else:
     import build_release as release
     import build_ui_update as ui
+    import wuc_build
 
 
 INDEX = Path(__file__).with_name('baselines') / f'v{release.BASE_VERSION}.json'
@@ -239,7 +240,7 @@ def verify_score_startup(base, candidate, receipt, probe):
     env = os.environ.copy()
     env.pop('PYTHONPATH', None)
     worker = probe/'engine/score_workspace_worker.py'
-    result = subprocess.run([python, '-X', 'utf8', '-B', '-u', worker, '--help'], cwd=probe,
+    result = subprocess.run([python, '-E', '-s', '-X', 'utf8', '-B', '-u', worker, '--help'], cwd=probe,
                             capture_output=True, encoding='utf-8', errors='replace', timeout=20, env=env,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
     if result.returncode or not all(flag in result.stdout for flag in ('--context', '--work')):
@@ -277,6 +278,7 @@ def publish(version, *, base=None, components=None):
         ui.compile_launcher(launcher, ui.ICON_PATH.resolve())
         target = Path(temp)/'candidate'
         files = public_inputs(launcher, reference, version, notes, components)
+        wuc_build.add_bridge(files)
         receipt = stage(target, version, reference, files)
         verify_score_startup(Path(base or release.BASELINE).resolve(), target, receipt, Path(temp)/'probe')
         target.rename(output)

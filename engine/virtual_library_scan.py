@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator
 import errno
+from functools import lru_cache
 import hashlib
 import os
 from pathlib import Path
 import re
 import stat
+import time
 import unicodedata
 
 
@@ -73,10 +75,10 @@ if os.name == "nt":
     _final_path = _winapi("GetFinalPathNameByHandleW", wt.DWORD, wt.HANDLE, wt.LPWSTR, wt.DWORD, wt.DWORD)
     _handle_info = _winapi("GetFileInformationByHandleEx", wt.BOOL, wt.HANDLE, ctypes.c_int, wt.LPVOID, wt.DWORD)
 
-    def _win_open(path: Path) -> int:
-        # GENERIC_READ, share read/write/delete, OPEN_EXISTING. Open a final
+    def _win_open(path: Path, *, stable=False) -> int:
+        # Deny concurrent writers and deleters only for a full recheck. Open a final
         # reparse point itself, never its target. Reject it before reading.
-        handle = _open_handle(str(path), 0x80000000, 7, None, 3, 0x00200000 | 0x00100000, None)
+        handle = _open_handle(str(path), 0x80000000, 1 if stable else 7, None, 3, 0x00200000 | 0x00100000, None)
         if handle == wt.HANDLE(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
@@ -84,7 +86,8 @@ if os.name == "nt":
             count = _final_path(handle, buf, len(buf), 0)
             if not count:
                 raise ctypes.WinError(ctypes.get_last_error())
-            if count >= len(buf) or Path(buf.value.removeprefix("\\\\?\\")) != path:
+            actual = buf.value.removeprefix("\\\\?\\") if count < len(buf) else None
+            if actual is None or (actual != str(path) and Path(actual) != path):
                 raise OSError(errno.EACCES, "素材的实际位置与登记路径不一致。", str(path))
             return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
         except BaseException:
@@ -189,13 +192,15 @@ def iter_audio_files(root: Path, *, cancel: _Cancel = None, exclude: Iterable[Pa
             yield path
 
 
+def _open_file(path: Path) -> int:
+    if os.name == "nt":
+        return _win_open(path)
+    return os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+
+
 def _reader(path: Path):
     _check_directories(path.parent)
-    if os.name == "nt":
-        fd = _win_open(path)
-    else:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    return os.fdopen(fd, "rb", buffering=0)
+    return os.fdopen(_open_file(path), "rb", buffering=0)
 
 
 def _stamp(fd: int) -> str:
@@ -206,13 +211,93 @@ def _stamp(fd: int) -> str:
     return f"1:{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{changed}"
 
 
+@lru_cache(maxsize=1024)
+def _registered_parent(root: str, directory: str) -> Path:
+    # Cache only the lexical check on exact spellings. Drives and directory
+    # entries can change even between adjacent files in the same folder.
+    base, parent = _local_path(root), _local_path(directory)
+    if not parent.is_relative_to(base):
+        raise OSError(errno.EACCES, "文件不在已登记目录内。", directory)
+    return parent
+
+
 def file_stamp(path: Path, root: Path) -> str:
     """A cache validity check, never a substitute for a file's SHA-256."""
-    root, path = _local_path(root), _local_path(path)
-    if path == root or not path.is_relative_to(root):
-        raise OSError(errno.EACCES, "文件不在已登记目录内。", str(path))
-    with _reader(path) as stream:
-        return _stamp(stream.fileno())
+    if not isinstance(root, Path):
+        root = _local_path(root)
+    if not isinstance(path, Path):
+        path = _local_path(path)
+    if not path.name or _invalid_part(path.name):
+        raise OSError(errno.EINVAL, "素材路径无效。", str(path))
+    _check_directories(_registered_parent(str(root), str(path.parent)))
+    # The metadata check only needs the descriptor. Constructing a stream
+    # would stat the same handle again, for every recording in the index.
+    fd = _open_file(path)
+    try:
+        return _stamp(fd)
+    finally:
+        os.close(fd)
+
+
+_V1_STAMP = re.compile(r"1:([1-9][0-9]{0,19}):([1-9][0-9]{0,19}):([1-9][0-9]{0,19}):"
+                       r"([1-9][0-9]{0,19}):([1-9][0-9]{0,19})")
+
+
+class ChangeTimeRechecks:
+    """Bound extra reads per candidate query. Never update scan proofs or cache a hash."""
+
+    def __init__(self):
+        self.files_left = 128
+        self.bytes_left = 1024 * 1024 * 1024
+        self.seconds_left = 8.0
+
+    def verify(self, path: Path, root: Path, published, current, sha) -> bool:
+        # Only the final Windows ChangeTime can advance. A full file digest,
+        # never the canonical recording ID, must match the published file.
+        if (os.name != "nt" or not self.files_left or self.seconds_left <= 0 or not isinstance(published, str)
+                or not isinstance(current, str) or not isinstance(sha, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", sha)):
+            return False
+        old, live = _V1_STAMP.fullmatch(published), _V1_STAMP.fullmatch(current)
+        if (not old or not live or old.groups()[:4] != live.groups()[:4]
+                or int(live[5]) <= int(old[5])):
+            return False
+        size = int(live[3])
+        if size > self.bytes_left:
+            return False
+        self.files_left -= 1
+        self.bytes_left -= size
+        started = time.monotonic()
+        deadline = started + self.seconds_left
+        try:
+            return (self._read(path, root, current, sha, size, deadline)
+                    and time.monotonic() <= deadline)
+        finally:
+            # Count failed opens and reads too, but not the ordinary metadata scan.
+            self.seconds_left -= time.monotonic() - started
+
+    @staticmethod
+    def _read(path, root, current, sha, size, deadline):
+        path = _local_path(path)
+        _check_directories(_registered_parent(str(root), str(path.parent)))
+        fd = _win_open(path, stable=True)
+        try:
+            if _stamp(fd) != current:
+                return False
+            digest = hashlib.sha256()
+            remaining = size
+            while remaining:
+                if time.monotonic() >= deadline:
+                    return False
+                block = os.read(fd, min(remaining, 1024 * 1024))
+                if not block:
+                    return False
+                digest.update(block)
+                remaining -= len(block)
+            return (time.monotonic() < deadline and not os.read(fd, 1) and _stamp(fd) == current
+                    and digest.hexdigest() == sha and file_stamp(path, root) == current)
+        finally:
+            os.close(fd)
 
 
 def hash_file(path: Path, *, cancel: _Cancel = None) -> str:

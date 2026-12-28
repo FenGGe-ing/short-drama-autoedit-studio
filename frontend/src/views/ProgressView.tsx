@@ -45,6 +45,8 @@ export function ProgressView() {
     openFolder,
     openLogFile,
     resumeJob,
+    ready,
+    activity,
     modelApiSaving,
     modelApiDirty,
   } = useAppStore();
@@ -334,7 +336,7 @@ export function ProgressView() {
                   <Button
                     variant="primary"
                     size="sm"
-                    disabled={modelApiSaving || modelApiDirty}
+                    disabled={!ready || activity.blocked || modelApiSaving || modelApiDirty}
                     onClick={resumeJob}
                   >
                     {runtime.recoveryAction.flag === "--resume-native" ? (

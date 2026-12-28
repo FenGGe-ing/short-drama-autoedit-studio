@@ -39,6 +39,19 @@ def first_pass(*items, **changes):
 
 
 class SamplingTests(unittest.TestCase):
+    def test_cut_off_note_keeps_original_decision_unconfirmed_without_automatic_retry(self):
+        schema = review.decision_schema([(0, 'H')], 'thorough')
+        send = Mock(return_value=first_pass(note='甲' * 30))
+        with self.assertRaisesRegex(review.ReviewNeeded, '画面说明达到字数上限'):
+            review.ask(send, 'camera_decision', '测试', schema, [], {})
+        send.assert_called_once()
+        send.return_value = dict(first_pass(note='甲' * 30), truncated=True)
+        with self.assertRaisesRegex(review.ReviewNeeded, '未完整返回'):
+            review.ask(send, 'camera_decision', '测试', schema, [], {})
+        send.return_value = first_pass(note='甲' * 29 + '。')
+        result = review.ask(send, 'camera_decision', '测试', schema, [], {})
+        self.assertEqual(result['note'], '甲' * 29 + '。')
+
     def test_budget_on_quiet_and_multishot_clips_and_overlap(self):
         row = dict(fps=25, n=254)
         busy = dict(row, picture_evidence=dict(cuts=[dict(frame=f, confidence=.9) for f in range(25, 240, 25)]))

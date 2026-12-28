@@ -36,6 +36,10 @@ def get_candidates(app_dir, role):
         with store.reader(Path(app_dir).resolve()) as db:
             if db is None or not db.execute("SELECT enabled FROM settings").fetchone()[0]:
                 return None
+            # The by_role index visits full rows in canonical hash order.
+            # Keep its working set in the private read connection only.
+            db.execute("PRAGMA cache_size=-16384")
+            db.row_factory = None
             rows = list(db.execute("""
                 SELECT p.path,p.root,p.stamp,p.sha,p.canonical,p.category
                   FROM published p JOIN roots r ON p.root=r.path
@@ -45,16 +49,21 @@ def get_candidates(app_dir, role):
         # Do not fall back to a machine-specific library on an index error.
         raise ValueError(f"无法读取虚拟素材库，请检查目录和索引权限。{exc}") from exc
     result = []
+    roots = {}
+    rechecks = scan.ChangeTimeRechecks()
     for canonical, group in groupby(rows, key=lambda row: row[4]):
         if not store.HASH.fullmatch(canonical):
             continue
         aliases = []
         for name, root, stamp, sha, _, category in group:
-            path, root = Path(name), Path(root)
+            if root not in roots:
+                roots[root] = Path(root)
+            path, root = Path(name), roots[root]
             if not store.HASH.fullmatch(sha) or path.suffix.lower() not in scan.SUPPORTED_EXTENSIONS:
                 continue
             try:
-                if scan.file_stamp(path, root) != stamp:
+                current = scan.file_stamp(path, root)
+                if current != stamp and not rechecks.verify(path, root, stamp, current, sha):
                     continue
             except (OSError, ValueError):
                 continue

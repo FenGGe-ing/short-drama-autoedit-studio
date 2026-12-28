@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { Captions, Check, Film, Loader2, Play, RefreshCw, Square } from "lucide-react";
 import { GlassButtonGroup, GlassButtonGroupItem } from "@/components/liquid-glass/glass-button-group";
 import { GlassSelect } from "@/components/liquid-glass/glass-select";
@@ -10,6 +9,7 @@ import { StudioGlassCard } from "@/components/ui/studio-glass-card";
 import { Switch } from "@/components/ui/switch";
 import { WorkspaceScriptField } from "@/components/ui/workspace-script-field";
 import { bridge } from "@/lib/bridge";
+import { scoreSourceMarks } from "@/lib/scoreWorkspace";
 import {
   SUBTITLE_MODES, SUBTITLE_STATES, type SubtitleJob, type WorkspaceForm,
 } from "@/lib/subtitleWorkspace";
@@ -20,12 +20,13 @@ import { SubtitleTailResults } from "@/views/SubtitleTailResults";
 function needsMapping(workspace: SubtitleWorkspaceState) {
   const { form, timelines } = workspace;
   return form.mode !== "endframe" && form.script && timelines.some((id) =>
-    !Object.hasOwn(form.mapping, id) && !form.script?.mapping[id]);
+    !(form.mapping[id] ?? form.script?.mapping[id]));
 }
 
 function canStart(workspace: SubtitleWorkspaceState, editBusy: boolean) {
-  return !editBusy && !workspace.busy && !workspace.pending && workspace.overview && workspace.timelines.length > 0 &&
-    !needsMapping(workspace) &&
+  return !editBusy && !workspace.busy && !workspace.pending && !workspace.writesBlocked && workspace.catalogReady &&
+    workspace.overview?.project_id && workspace.timelines.length > 0 && workspace.timelines.length <= 250 &&
+    !workspace.trackBlocked && !needsMapping(workspace) &&
     (workspace.form.mode === "endframe" || (!workspace.scriptBinding.blocked &&
       (!workspace.form.scriptPath.trim() || workspace.form.script)));
 }
@@ -59,23 +60,17 @@ function TailPath({ label, value, placeholder, disabled, onChange }: {
 }
 
 export function SubtitleTailView({ workspace, scoreBusy }: { workspace: SubtitleWorkspaceState; scoreBusy: boolean }) {
-  const { runtime } = useAppStore();
+  const { runtime, activity } = useAppStore();
   const { overview, form, setForm, timelines, setTimelines, job } = workspace;
-  const disabled = runtime.busy || scoreBusy || workspace.busy || workspace.pending;
+  const refreshLocked = runtime.busy || scoreBusy || workspace.busy || workspace.pending ||
+    activity.score !== "idle" || !!activity.submitting;
+  const disabled = refreshLocked || !workspace.catalogReady;
   const includesSubtitles = form.mode !== "endframe";
   const includesTail = form.mode !== "subtitles";
   const originalIds = overview?.timelines.filter((row) => !row.kit_output).map((row) => row.id) ?? [];
-  const selectedRows = overview?.timelines.filter((row) => timelines.includes(row.id)) ?? [];
-  const availableTracks = selectedRows[0]?.audio_tracks.filter((track) => track.enabled && track.clip_count > 0 &&
-    selectedRows.every((row) => row.audio_tracks.some((item) => item.index === track.index && item.enabled && item.clip_count > 0))) ?? [];
+  const { availableTracks, showOutputs, setShowOutputs } = workspace;
+  const marks = scoreSourceMarks(overview?.timelines ?? []);
   const presets = [...new Set([overview?.fallback, ...(overview?.presets ?? [])].filter((name): name is string => Boolean(name)))];
-  const [showOutputs, setShowOutputs] = useState(false);
-
-  useEffect(() => {
-    if (form.track !== "0" && !availableTracks.some((track) => String(track.index) === form.track)) {
-      setForm((prior) => ({ ...prior, track: "0" }));
-    }
-  }, [availableTracks, form.track, setForm]);
 
   const set = <Key extends keyof WorkspaceForm>(key: Key, value: WorkspaceForm[Key]) =>
     setForm((prior) => ({ ...prior, [key]: value }));
@@ -87,13 +82,24 @@ export function SubtitleTailView({ workspace, scoreBusy }: { workspace: Subtitle
           <h1 className="text-[21px] font-semibold tracking-[-0.025em]">新建字幕尾帧</h1>
           <p className="text-[13px] text-[var(--text-secondary)]">为当前 DaVinci Resolve 工程的时间线制作字幕和尾帧。</p>
         </div>
-        <Button size="sm" onClick={workspace.refresh} disabled={disabled} aria-label="刷新时间线">
+        <Button size="sm" onClick={workspace.refresh} disabled={refreshLocked} aria-label="刷新时间线">
           <RefreshCw className="size-4" /> 刷新时间线
         </Button>
       </header>
 
       {workspace.error && <div role="alert" className="rounded-[18px] border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-4 py-3 text-sm">
         {workspace.error}
+      </div>}
+      {workspace.historyError && <div role="alert" className="flex flex-wrap items-center gap-2 text-[13px] [overflow-wrap:anywhere]">
+        未能恢复最近任务。{workspace.historyError}
+        <Button size="xs" disabled={workspace.pending} onClick={workspace.retryHistory}>重新读取任务</Button>
+        {!job && !!workspace.recent.length && <select aria-label="打开其他最近任务" value="" disabled={refreshLocked}
+          onChange={event => void workspace.openJob(event.currentTarget.value)}>
+          <option value="" disabled>打开其他任务</option>
+          {workspace.recent.map(item => <option key={item.job_id} value={item.job_id}>
+            {item.project_name} · {item.job_id.slice(-6)}
+          </option>)}
+        </select>}
       </div>}
 
       <StudioGlassCard className="space-y-3 px-5 py-4">
@@ -102,10 +108,13 @@ export function SubtitleTailView({ workspace, scoreBusy }: { workspace: Subtitle
             <h2 className="truncate text-[15px] font-semibold">{overview?.project_name || "当前达芬奇工程"}</h2>
             <p className="mt-1 text-[12px] text-[var(--text-muted)]">
               {overview ? "已选 " + timelines.length + " 条时间线" : workspace.pending ? "正在读取时间线…" : "打开工程后刷新时间线。"}
+              {overview && (workspace.refreshing ? " · 正在核对工程" : !workspace.catalogReady && !refreshLocked ? " · 尚未核实，请刷新时间线" : "")}
             </p>
           </div>
           <SegmentedControl label="制作内容" options={SUBTITLE_MODES} value={form.mode} onChange={(mode) => set("mode", mode)} disabled={disabled} />
         </div>
+        {workspace.catalogNotice && <p role="status" className="text-[12px] text-[var(--text-secondary)]">{workspace.catalogNotice}</p>}
+        {timelines.length > 250 && <p role="alert" className="text-[12px]">每次最多制作 250 条时间线，请分批选择。</p>}
         {overview && (
           <div className="border-t border-[var(--border-subtle)] pt-3">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -122,6 +131,7 @@ export function SubtitleTailView({ workspace, scoreBusy }: { workspace: Subtitle
               {!overview.timelines.length && <p className="py-3 text-[13px] text-[var(--text-muted)]">当前工程没有时间线。</p>}
               {overview.timelines.filter((row) => showOutputs || !row.kit_output || timelines.includes(row.id)).map((row) => {
                 const selected = timelines.includes(row.id);
+                const mark = marks.get(row.id);
                 const scriptEpisode = form.mapping[row.id] ?? form.script?.mapping[row.id] ?? "";
                 return (
                   <div key={row.id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-[16px] bg-[var(--surface-subtle)] px-3 py-1.5">
@@ -131,11 +141,12 @@ export function SubtitleTailView({ workspace, scoreBusy }: { workspace: Subtitle
                         setTimelines((ids) => checked ? [...ids, row.id] : ids.filter((id) => id !== row.id));
                       }} />
                       <span className="truncate" title={row.name}>{row.name}</span>
+                      {mark && <span title={row.id} className="max-w-[45%] text-[11.5px] text-[var(--text-muted)] [overflow-wrap:anywhere]">ID {mark}</span>}
                       {row.id === overview.current_timeline && <Badge className="shrink-0">当前</Badge>}
                     </label>
-                    <span className="text-[11.5px] tabular-nums text-[var(--text-muted)]">{row.fps} fps</span>
+                    {!!row.fps && <span className="text-[11.5px] tabular-nums text-[var(--text-muted)]">{row.fps} fps</span>}
                     {selected && includesSubtitles && form.script &&
-                      <select aria-label={row.name + "的剧本集数"} value={scriptEpisode} disabled={disabled}
+                      <select aria-label={row.name + (mark ? " ID " + mark : "") + "的剧本集数"} value={scriptEpisode} disabled={disabled || workspace.scriptBinding.blocked}
                         className="max-w-[165px] rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-1 text-[12px]"
                         onChange={(event) => {
                           const episode = event.currentTarget.value;
@@ -163,13 +174,23 @@ export function SubtitleTailView({ workspace, scoreBusy }: { workspace: Subtitle
           <div className="flex flex-wrap gap-x-4 gap-y-3">
             <GlassSelect label="对白音轨" disabled={disabled} value={form.track} onValueChange={(value) => set("track", value || "0")}
               className="min-w-[152px] flex-1 [&>button]:h-9 [&>button]:text-[13px]"
-              options={[{ value: "0", label: "自动识别" }, ...availableTracks.map((track) => ({
+              options={[{ value: "0", label: "自动识别" },
+                ...(workspace.manualUnavailable ? [{ value: form.track, label: "A" + form.track + " · 待核对" }] : []),
+                ...availableTracks.map((track) => ({
                 value: String(track.index), label: "A" + track.index + (track.name ? " · " + track.name : ""),
               }))]} />
             <GlassSelect label="字幕预设" disabled={disabled} value={form.preset || overview?.fallback || ""}
               onValueChange={(value) => set("preset", value || "")} className="min-w-[180px] flex-1 [&>button]:h-9 [&>button]:text-[13px]"
               options={presets.map((name) => ({ value: name, label: name }))} placeholder="默认字幕预设" />
           </div>
+          {workspace.catalogReady && timelines.length > 0 && (workspace.detailsError
+            ? <div role="alert" className="flex flex-wrap items-center gap-2 text-[12px] [overflow-wrap:anywhere]">
+                {workspace.detailsError} 可改用自动识别，或刷新时间线。
+                <Button size="xs" disabled={disabled} onClick={workspace.retryDetails}>重试读取音轨</Button>
+              </div>
+            : workspace.detailsPending
+              ? <p role="status" className="text-[12px] text-[var(--text-muted)]">正在核对所选时间线的音轨…</p>
+              : workspace.trackBlocked && <p role="alert" className="text-[12px]">部分所选时间线无法使用 A{form.track}，请重选对白音轨或改用自动识别。</p>)}
           <Switch checked={form.separateVoice} disabled={disabled} label="识别前分离人声" onCheckedChange={(next) => set("separateVoice", next)} />
         </>}
         {includesTail && <div className={includesSubtitles ? "space-y-3 border-t border-[var(--border-subtle)] pt-4" : "space-y-3"}>
@@ -194,12 +215,12 @@ export function SubtitleTailView({ workspace, scoreBusy }: { workspace: Subtitle
 }
 
 export function SubtitleTailDock({ workspace, scoreBusy }: { workspace: SubtitleWorkspaceState; scoreBusy: boolean }) {
-  const { runtime } = useAppStore();
+  const { runtime, activity } = useAppStore();
   const { job, form, busy, pending, stopping, overview, timelines } = workspace;
   const mode = SUBTITLE_MODES.find((option) => option.value === form.mode)?.label;
   const finished = job?.episodes.filter((episode) => ["review", "completed", "failed", "cancelled"].includes(episode.status)).length;
   const start = () => {
-    if (!canStart(workspace, runtime.busy || scoreBusy)) return;
+    if (!overview || !canStart(workspace, runtime.busy || scoreBusy)) return;
     const preRoll = form.mode === "subtitles" ? .88 : Number(form.preRoll);
     if (!Number.isFinite(preRoll) || preRoll < 0 || preRoll > 5) {
       workspace.setError("尾帧叠画提前量应为 0 到 5 秒。");
@@ -209,10 +230,17 @@ export function SubtitleTailDock({ workspace, scoreBusy }: { workspace: Subtitle
       const value = form.mapping[id] ?? form.script?.mapping[id];
       return value ? [[id, value === "__transcribe" ? null : value]] : [];
     }));
+    const selected = new Set(timelines);
+    const names = Object.fromEntries(overview.timelines.filter(row => selected.has(row.id)).map(row => [row.id, row.name]));
+    if (Object.keys(names).length !== timelines.length) {
+      workspace.setError("请刷新时间线后重新选择。");
+      return;
+    }
     void workspace.changeJob("start", {
-      project_id: overview?.project_id, timelines, kind: form.mode, auto_write: form.autoWrite,
+      project_id: overview.project_id, timelines, kind: form.mode, auto_write: form.autoWrite,
+      timeline_names: names, catalog_revision: overview.catalog_revision,
       script_id: form.mode === "endframe" ? undefined : form.script?.id,
-      script_mapping: form.mode === "endframe" ? {} : mapping, dialogue_track: Number(form.track),
+      script_mapping: form.mode === "endframe" ? {} : mapping, dialogue_track: form.mode === "endframe" ? 0 : Number(form.track),
       preset: form.preset, vocal_separation: form.separateVoice, tail: form.tailPath.trim(), pre_roll_sec: preRoll,
     }).then((next?: SubtitleJob) => {
       if (next) {
@@ -233,12 +261,12 @@ export function SubtitleTailDock({ workspace, scoreBusy }: { workspace: Subtitle
                 : mode + " · 已选 " + timelines.length + " 条时间线"}
             </p>
             <p className="truncate text-[11.5px] text-[var(--text-muted)]">
-              {runtime.busy ? "等待当前剪辑任务结束。" : scoreBusy ? "等待当前配乐音效任务结束。" : workspace.message || (form.autoWrite ? "生成后自动写入达芬奇。" : "生成草稿与预览。")}
+              {runtime.busy ? "等待当前剪辑任务结束。" : activity.notice || (scoreBusy ? "等待当前配乐音效任务结束。" : workspace.recovering ? "正在核对运行中的任务…" : workspace.message || (form.autoWrite ? "生成后自动写入达芬奇。" : "生成草稿与预览。"))}
             </p>
           </div>
         </div>
         <GlassButtonGroup size="md" material="clear" aria-label="字幕尾帧制作操作">
-          <GlassButtonGroupItem disabled={!busy || pending || stopping} onClick={workspace.cancel}>
+          <GlassButtonGroupItem disabled={!busy || pending || stopping || workspace.recovering} onClick={workspace.cancel}>
             {stopping ? <Loader2 aria-hidden className="animate-spin" /> : <Square aria-hidden />}
             {stopping ? "正在停止" : "安全停止"}
           </GlassButtonGroupItem>

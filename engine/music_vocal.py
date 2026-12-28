@@ -69,6 +69,11 @@ def _session(model,identity):
     except (ImportError,OSError) as error:
         raise RuntimeError('该运行时缺少本地 ONNX Runtime。') from error
     options = ort.SessionOptions()
+    # Reuse the model, but release the large MDX work buffers between calls.
+    # Keeping ORT's CPU arena pins several GiB throughout the next edit pass.
+    options.enable_cpu_mem_arena = False
+    options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    options.add_session_config_entry('session.inter_op.allow_spinning', '0')
     options.intra_op_num_threads = min(4,os.cpu_count() or 1)
     options.inter_op_num_threads = 1
     try:

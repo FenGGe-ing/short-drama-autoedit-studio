@@ -14,6 +14,7 @@ import re
 from typing import Sequence
 
 from .linebreak_engine import clean_subtitle_text
+from .script_parser import _pinyin
 
 _RATE = 16_000
 _MAX_PROBES = 32
@@ -250,6 +251,40 @@ def _lost_tail(reads, tokens, offsets, original, first, last, left, right, islan
     return True
 
 
+def _confirmed_right_clock(answers, original, displayed, lines):
+    """Allow one nasal-final disagreement to confirm timing only, never a text edit."""
+    roles = getattr(lines, "speakers", ())
+    if not roles or len(roles) != len(lines) or original != displayed or len(answers) != 6:
+        return False
+    alternative = answers[-1]
+    if (len(original) < 7 or len(alternative) != len(original)
+            or answers[0] != answers[1] or answers[0] != answers[2]):
+        return False
+    differences = [i for i, (a, b) in enumerate(zip(original, alternative)) if a != b]
+    if len(differences) != 1 or not 1 <= differences[0] < len(original) - 3:
+        return False
+    i = differences[0]
+    a, b = original[i], alternative[i]
+    if (not _HAN.fullmatch(a) or not _HAN.fullmatch(b)
+            or any(ch in "零〇一二两三四五六七八九十百千万亿几不没无别未非否莫勿谁我你他她它您们儿" for ch in (a, b))):
+        return False
+    shorter, longer = sorted((_pinyin(a), _pinyin(b)), key=len)
+    if len(shorter) < 2 or longer not in (shorter + "n", shorter + "ng"):
+        return False
+    for name in (*roles, *getattr(lines, "hotwords", ())):
+        if name and any(text.startswith(name, pos) for text in (original, alternative)
+                        for pos in range(max(0, i - len(name) + 1), i + 1)):
+            return False
+    # The independent leading crops and the entire original right clause
+    # must identify one named row without a competing script reading.
+    anchor = answers[0].replace("儿", "")[2:]
+    if len(anchor) < 4 or len(set(anchor)) < 3:
+        return False
+    rows = [clean_subtitle_text(line).replace("儿", "") for line in lines]
+    return (sum(row.count(original) for row in rows) == 1 and not any(alternative in row for row in rows)
+            and any(role and anchor + original in row for role, row in zip(roles, rows)))
+
+
 def _paired_clauses(reads, tokens, offsets, original, first, split, last, left, right, islands, script_lines):
     """A chain of zero-length words straddles a nearby, independently audible clause gap."""
     start, junction, tail = (tokens[first]["start_sec"], tokens[split]["start_sec"],
@@ -278,8 +313,13 @@ def _paired_clauses(reads, tokens, offsets, original, first, split, last, left, 
         return False
     answers = reads.read([(t, cut) for t in leading] + [(cut, tail)])
     right_variants = (right_text, "".join(t["text"] for t in tokens[split:last]))
-    if not answers or answers[-1] not in right_variants:
+    if not answers:
         return False
+    verified_right = answers[-1]
+    if verified_right not in right_variants:
+        if not _confirmed_right_clock(answers, *right_variants, script_lines):
+            return False
+        verified_right = right_text
     left_variants = (left_text, "".join(t["text"] for t in tokens[first:split]))
     def begins(answer):
         if answer in left_variants:
@@ -298,7 +338,7 @@ def _paired_clauses(reads, tokens, offsets, original, first, split, last, left, 
             and sum(a != b for a, b in zip(short, ref)) == 1 for ref in left_variants
         ):
             return False
-        context = short[2:] + answers[-1][:4].replace("儿", "")
+        context = short[2:] + verified_right[:4].replace("儿", "")
         return sum(clean_subtitle_text(line).replace("儿", "").count(context) for line in script_lines) == 1
 
     if not all(map(begins, answers[:2])):
