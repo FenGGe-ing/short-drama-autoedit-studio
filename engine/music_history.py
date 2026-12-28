@@ -133,7 +133,7 @@ def _check_original_cues(cues, planned, observed, fps):
             raise ValueError('原曲片段的配乐段编号、真实媒体、轨道或时间线位置未通过达芬奇回读。')
         if _original_trim(actual, 'library_source') != trim:
             raise ValueError('原曲片段的源入出点未通过达芬奇回读。')
-        fields = ('native_fades', 'transition_in', 'transition_out', 'closing_fade')
+        fields = ('native_fades', 'transition_in', 'transition_out', 'closing_fade', 'gain_envelope')
         if 'music_reference' in actual or 'source_bounds' in actual:
             if actual.get('music_reference') != 'original' or actual.get('score_cue') != index:
                 raise ValueError('原曲片段的引用方式或配乐段编号未通过回读。')
@@ -166,7 +166,15 @@ def _check_continuous_cues(edit, receipt):
     if fps != edit['fps']:
         raise ValueError('配乐回读帧率与剪辑计划不符。')
     plan = edit['music_plan']
-    planned = [row for row in edit['audio'] if row['role'] in ('music', '配乐')]
+    rows = edit['audio']
+    if receipt.get('music_keyframes'):
+        from music_envelope import compact_music
+        if edit.get('music_volume_keys') != 1:
+            raise ValueError('已有配乐决定未要求写入音量关键帧。')
+        rows = compact_music(rows)
+        if sum('gain_envelope' in row for row in rows) != receipt['music_keyframes']['clips']:
+            raise ValueError('配乐音量关键帧的片段数量与计划不符。')
+    planned = [row for row in rows if row['role'] in ('music', '配乐')]
     if plan.get('media_reference') == 'original' or any(row.get('music_reference') == 'original' for row in planned):
         _check_original_cues(plan['cues'], planned, receipt['segments'], fps)
         return

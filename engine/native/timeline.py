@@ -469,6 +469,9 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
             pool,folder,job,work,plan,selected_effects,project.GetUniqueId(),timeline_id)
         sources.update(audio_sources)
         facts.update(audio_facts)
+    from . import volume_draft
+    plan,selected_effects,skipped_effects,volume_notice=volume_draft.plan_for_write(
+        app,pool,plan,facts,selected_effects,skipped_effects)
     audio=plan.get('audio',[])
     for source in sorted(pictures):
         guard()
@@ -545,6 +548,12 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
         guard()
         check(timeline.GetIsTrackEnabled('audio',track) or timeline.SetTrackEnable('audio',track,True),
               f'无法启用 A{track} 音轨')
+    volume_receipt=None
+    if any('gain_envelope' in row for row in rows):
+        check(editable and plan.get('music_volume_keys')==1,'未登记的配乐音量曲线，停止写入')
+        timeline,volume_receipt=volume_draft.install_episode(
+            app,project,timeline,rows,work,job,folder,sources,facts)
+        timeline_id=timeline.GetUniqueId()
     def guard_destination():
         _guard_destination(project,timeline_id,guard)
     source_bins.require_selected(pool,folder)
@@ -559,6 +568,11 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
     # these proofs from the reopened items would hide a changed endpoint.
     source_edges=[]
     for row in rows:
+        if 'gain_envelope' in row:
+            # Already present and checked in the imported music template.
+            # Never apply the scalar level again or re-insert a missing curve.
+            check(volume_receipt and clips.addressed_item(timeline,row),'整段配乐关键帧片段丢失')
+            continue
         key = clips.file_key(row['path'])
         clips.append(timeline,pool,sources[key],row,facts[key],guard=guard_destination,source_edges=source_edges)
     # Linking and clip effects leave track membership and record positions intact.
@@ -580,6 +594,11 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
     marker_report = markers.apply(timeline, findings)
     guard()
     if not current_mode:
+        if volume_receipt:
+            # Once the first save can start, losing an export or proof file
+            # must not cause the successfully saved timeline to be deleted.
+            guard_destination()
+            job['_native_register']('music_save',timeline)
         project = reopen_new_project(manager,project,guard)
     guard()
     timeline = activate_timeline(project,timeline_id)
@@ -613,7 +632,7 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
             if editable:
                 window=audio_windows[(row['track'],row['at'])]
                 segment.update({key:window[key] for key in
-                                ('track_index','native_fades',*TRANSITION_EDGES) if key in window})
+                                ('track_index','native_fades','gain_envelope',*TRANSITION_EDGES) if key in window})
             if row['score'].get('music_reference')=='original':
                 source=facts[clips.file_key(row['path'])]
                 full=clips.full_pcm_window(row,source)
@@ -653,6 +672,10 @@ def build(app, manager, project, job, work, plan, selected=None, scale_report=No
         if '_source_edges' in job:
             job['_source_edges'].extend(source_edges)
     score_receipt=dict(fps=25,segments=score)
+    if volume_receipt:
+        score_receipt['music_keyframes']=volume_receipt
+    if volume_notice:
+        score_receipt['music_note']=volume_notice
     if editable:
         score_receipt.update(version=NATIVE_LAYOUT_VERSION,
                              transitions=[row for row in saved_audio['transitions'] if row['role']=='配乐'])

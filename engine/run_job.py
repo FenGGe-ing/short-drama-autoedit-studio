@@ -111,7 +111,14 @@ def review_note(work, job, edit, *, audio_fields=None):
     if music:
         saved = checked_cues(work, edit)
         if music.get('version', 1) >= 3:
-            message += f' 配乐 {len(saved)} 首，共 {len(music["cues"])} 个片段。'
+            score = json.loads((work/'resolve'/'配乐分段核对.json').read_text(encoding='utf-8-sig')) if edit.get('music_volume_keys')==1 else {}
+            count = len(score.get('segments',music['cues']))
+            message += f' 配乐 {len(saved)} 首，共 {count} 个片段。'
+            if score.get('music_keyframes'):
+                stats=score['music_keyframes']
+                message += f' {stats["clips"]} 段用音量关键帧避让对白。'
+            if score.get('music_note'):
+                message += ' '+score['music_note']
         else:
             message += f' 配乐 {len(saved)} 段。'
         if music.get('exception'):
@@ -236,6 +243,11 @@ def prepare(job, work, *, source_rows=None):
     if not edit.get('segments'):
         raise ValueError('没有可用的画面区间，请检查素材和剧本是否同一集。')
     edit=new_plan(edit,selected['tail_has_audio'])
+    # Only new decisions opt in. Preserve the measured ramp decisions so
+    # SFX and peak checks, and recovery on older Resolve, stay reproducible.
+    if any(str((row.get('transition_out') or {}).get('id','')).startswith(('body-', 'reserve-'))
+           for row in edit.get('audio',()) if row.get('music_reference')=='original'):
+        edit['music_volume_keys']=1
     if selected['tail_has_audio']:
         edit['tail_gain_db']=selected['tail_audio_level']['gain_db']
     save_accepted(job,work,edit)

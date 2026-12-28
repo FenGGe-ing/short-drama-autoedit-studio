@@ -72,7 +72,13 @@ def sdk(job):
     try:
         with os.add_dll_directory(str(app_home)):
             import resolve_edit
-            yield resolve_edit.connect()
+            if __package__:
+                from .native.volume_keys import export_session
+            else:
+                from native.volume_keys import export_session
+            app = resolve_edit.connect()
+            with export_session(app):
+                yield app
     finally:
         sys.path[:]=old_path
         if old_lib is None:
@@ -408,7 +414,25 @@ def _export(job, work, prepared, on_episode, single):
                 created_uid=None
                 def register(kind,item):
                     nonlocal created_uid
-                    if kind=='timeline':
+                    if kind=='music_candidate':
+                        candidate=item.GetUniqueId()
+                        check(created_uid and candidate and candidate!=created_uid and candidate not in before
+                              and not record.get('music_pending'), '整段配乐副本缺少新的独立身份')
+                        record['music_pending']=dict(draft=created_uid,candidate=candidate)
+                        save_journal()
+                    elif kind=='music_commit':
+                        candidate=item.GetUniqueId()
+                        check(record.get('music_pending')==dict(draft=created_uid,candidate=candidate)
+                              and item.GetName()==number, '整段配乐最终身份与本集记录不符')
+                        created_uid=candidate
+                        record['music_binding']=record.pop('music_pending')
+                        save_journal()
+                    elif kind=='music_save':
+                        check(record.get('music_binding',{}).get('candidate')==item.GetUniqueId()==created_uid
+                              and item.GetName()==number, '配乐保存前的时间线身份不符')
+                        record.update(music_save_started=True,attempt=str(attempt))
+                        save_journal()
+                    elif kind=='timeline':
                         identity=item.GetUniqueId()
                         check(identity and identity not in before and created_uid in (None,identity),
                               '新导入的分集时间线身份不符，已保留原时间线')
@@ -458,6 +482,14 @@ def _export(job, work, prepared, on_episode, single):
                         if temporary_edit_error(error) and durable.get('phase') in ('verified_receipt_pending','verified'):
                             raise RetryableEditError(message) from error
                         raise RuntimeError(message) from error
+                    if record.get('music_save_started'):
+                        record.update(error=str(error),attempt=str(attempt))
+                        save_journal()
+                        raise RuntimeError(f'第{number}集已进入保存阶段，整段配乐时间线已保留，请核对：{error}') from error
+                    if record.get('music_pending'):
+                        record.update(error=str(error),attempt=str(attempt))
+                        save_journal()
+                        raise RuntimeError(f'第{number}集配乐副本交接未完成，保留现场供核对：{error}') from error
                     project=_recover_episode(manager,uid,name,number,before,created_uid=created_uid,
                                              finished=subjob.get('_finished_bin'))
                     record.update(phase='failed',error=str(error))

@@ -179,6 +179,9 @@ def verify_native_audio(timeline, evidence, *, project_uid=None):
             observed.append(dict(row,track_index=track,start_frame=int(start),end_frame=int(end),path=path,
                                  **observed_audio_fields(item,row)))
     check(len(observed)==len(evidence['items']),'原生音频核对记录引用了无效音轨')
+    if any('gain_envelope' in row for row in observed):
+        from .volume_keys import verify_timeline
+        verify_timeline(timeline,observed)
     transitions=_audio_transitions(observed)
     check(transitions==evidence['transitions'],'原生音频转场与计划不符')
     return dict(version=NATIVE_LAYOUT_VERSION,items=observed,transitions=transitions)

@@ -129,6 +129,10 @@ def audio_window(row):
                 end_frame=row['at']+row['duration'],path=row['path'],
                 **{key:row[key] for key in (*TRANSITION_EDGES,'native_fades','source_cut_fade_out','display_name','metered_gain_db','library_identity')
                    if key in row})
+    if 'gain_envelope' in row:
+        check(row['role']=='配乐','只有新增配乐能写入音量关键帧')
+        window.update(gain_envelope=row['gain_envelope'],gain_db=row['gain_db'],
+                      source_fps=row['source_fps'],source_frames=[row['in'],row['out']])
     if row.get('sfx_reference')=='original':
         # A single source can supply several different sounds at the same
         # duration. Path and record time alone cannot prove the right trim.
@@ -215,6 +219,11 @@ def library_row(spec, source, track, at, duration, *, timeline_fps=25):
     row=dict(kind='audio',track=track,at=at,duration=duration,path=str(Path(spec['path']).resolve()),
              source_fps=rate,timeline_fps=float(timeline_fps),gain_db=spec.get('gain_db'),
              **{'in':first,'out':last})
+    if 'gain_envelope' in spec:
+        check(spec.get('music_reference')=='original' and spec.get('role')=='music'
+              and timeline_fps==rate==25 and last-first==duration,
+              '只有 25 帧原曲才能使用音量关键帧')
+        row['gain_envelope']=spec['gain_envelope']
     if spec.get('sfx_reference')=='original':
         row['sfx_reference']='original'
     if _library_original(spec):

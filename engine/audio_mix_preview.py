@@ -53,23 +53,39 @@ def _frame_range(row):
 
 
 def _clip_level(row, clip_start, clip_end, first, length, step, gain_db):
-    level = 10 ** (gain_db / 20)
     fades = row.get('native_fades')
     if fades is None and 'role' not in row and (row.get('transition_in') or row.get('transition_out')):
         from audio_track_contract import _dialogue_fades
         fades = _dialogue_fades(row)
     fades = fades or {}
     fade_in, fade_out = int(fades.get('fade_in', 0)), int(fades.get('fade_out', 0))
-    if not (fade_in or fade_out):
-        return level
-    position = (first - clip_start) * step + np.arange(length, dtype='float64')
-    envelope = np.ones(length)
+    curved = 'gain_envelope' in row
+    if not (curved or fade_in or fade_out):
+        return 10 ** (gain_db / 20)
+    offset = (first - clip_start) * step
+    position = np.arange(offset, offset + length, dtype='float64')
+    if curved:
+        if __package__:
+            from .music_envelope import gain_db_at
+        else:
+            from music_envelope import gain_db_at
+        # Validate the complete curve once, then evaluate only this window.
+        # The levels are absolute and the points are clip-local boundaries.
+        # The old internal fades have already been combined in amplitude.
+        gain_db_at(row, 0)
+        points = row['gain_envelope']['points']
+        envelope = np.interp(position, [p['frame'] * step for p in points],
+                              [10 ** (p['gain_db'] / 20) for p in points])
+    else:
+        envelope = np.ones(length)
     if fade_in:
         envelope *= np.clip(position / max(1, fade_in * step - 1), 0, 1)
     if fade_out:
         remaining = (clip_end - clip_start) * step - 1 - position
         envelope *= np.clip(remaining / max(1, fade_out * step - 1), 0, 1)
-    return level * envelope[:, None]
+    if not curved:
+        envelope *= 10 ** (gain_db / 20)
+    return envelope[:, None]
 
 
 def stereo_pcm(data):
@@ -221,7 +237,7 @@ def with_score_clock(job, report):
     return job
 
 
-def _music_for_effect(job, row, local_frame, count, *, dual_mono):
+def _music_for_effect(job, row, local_frame, count, *, dual_mono, mono=False, rate=RATE):
     """Match native library_row coordinates without moving the score itself."""
     start = row['source_in_s']
     if not math.isfinite(start) or start < 0:
@@ -229,6 +245,8 @@ def _music_for_effect(job, row, local_frame, count, *, dual_mono):
     # New cuts use a 25 fps media clock. A score workspace can have another
     # clock, so do not guess its rounding if source facts are not available.
     fps = row.get('source_fps')
+    if fps is None and 'gain_envelope' in row:
+        fps = FPS  # compact_music requires a proven 25 fps source
     if fps is None:
         fps = job.get('_native_preview_music_fps') if job.get('_score_workspace') else FPS
     if type(fps) in (int, float) and math.isfinite(fps) and fps > 0:
@@ -240,11 +258,11 @@ def _music_for_effect(job, row, local_frame, count, *, dual_mono):
     # source decoder for a fractional seek can round twice across sample rates.
     pre_roll = min(start, math.ceil(lead / SAMPLES_PER_FRAME) / FPS)
     data = source_pcm(job, row['path'], start - pre_roll, count / FPS + pre_roll,
-                      rate=RATE, mono=False, dual_mono=dual_mono)
-    trim = round(pre_roll * RATE) - lead
+                      rate=rate, mono=mono, dual_mono=dual_mono)
+    trim = round(pre_roll * rate) - round(lead * rate / RATE)
     if trim < 0 and len(data):
         data = np.pad(data, ((-trim, 0), (0, 0)))
-    return data[max(0, trim):max(0, trim) + count * SAMPLES_PER_FRAME]
+    return data[max(0, trim):max(0, trim) + count * (rate // FPS)]
 
 
 def effect_mix_window(job, tracks, first, stop, **options):
@@ -275,8 +293,10 @@ def window(job,tracks,first,stop,*,mono=False,rate=RATE,align_music=False):
             continue
         mono_route=(row.get('native_route')=='mono_duplicated_to_stereo_without_attenuation' or
                     row.get('dialogue_normalization',{}).get('source_measurement',{}).get('channels')==1)
-        if align_music and not mono and rate==RATE and row.get('music_reference')=='original':
-            signal=_music_for_effect(job,row,a-lo,b-a,dual_mono=mono_route)
+        if row.get('music_reference')=='original' and (
+                'gain_envelope' in row or (align_music and not mono and rate==RATE)):
+            signal=_music_for_effect(job,row,a-lo,b-a,dual_mono=not mono and mono_route,
+                                     mono=mono,rate=rate)
         else:
             source_in=row['source_in_s']+(a-lo)/FPS
             signal=source_pcm(job,row['path'],source_in,(b-a)/FPS,rate=rate,mono=mono,dual_mono=not mono and mono_route)

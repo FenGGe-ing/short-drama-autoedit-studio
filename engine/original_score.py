@@ -281,6 +281,8 @@ def _measure_window(job, rows, first, stop, sources, fades=None):
                    r.get('native_route'),r.get('dialogue_normalization',{}).get('source_measurement',{}).get('channels')]
                   for r in rows]
         key=[ffmpeg,selected,first,stop,fades,FPS,RATE,MUSIC_METER_WINDOW_S]
+        if any('gain_envelope' in r for r in rows):
+            key.append([r.get('gain_envelope') for r in rows])
         try:
             cache=cache_path(job,'original-music-meter-v1',key)
             saved=cached_json(cache)

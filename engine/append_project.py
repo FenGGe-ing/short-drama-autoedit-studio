@@ -134,6 +134,9 @@ def owned_fingerprint(project,record):
         candidate=project.GetTimelineByIndex(i)
         if candidate.GetUniqueId()==record.get('timeline_uid'):
             timeline=dict(uid=candidate.GetUniqueId(),name=candidate.GetName(),state=_snapshot(project,candidate))
+            if record.get('music_binding'):
+                from native.volume_keys import audio_fingerprint
+                timeline['audio_fingerprint']=audio_fingerprint(candidate)
             break
     folder=None
     def visit(node):
@@ -377,7 +380,8 @@ def append(job,work,prepared,on_episode,single):
         def verify_saved_edges():
             # The backup itself saves again. Verify only this task's known
             # edge-bearing timelines before exporting, not arbitrary user cuts.
-            edges=[(uid,row) for uid,row in baseline['timelines'].items() if row.get('source_edges')]
+            edges=[(uid,row) for uid,row in baseline['timelines'].items() if row.get('source_edges')
+                   or any('gain_envelope' in s for s in row.get('native_audio',{}).get('items',()))]
             if not edges:
                 return
             # As in live_snapshot, Resolve can expose incomplete properties
@@ -390,12 +394,16 @@ def append(job,work,prepared,on_episode,single):
                     if not current or current.GetUniqueId()!=uid:
                         current=timeline.activate_timeline(project,uid)
                     _verify_source_edges(current,row)
+                    if any('gain_envelope' in s for s in row.get('native_audio',{}).get('items',())):
+                        with episode_readback(row.get('task_episode')):
+                            verify_native_audio(current,row['native_audio'])
             finally:
                 if saved and current and saved.GetUniqueId()!=current.GetUniqueId():
                     guard()
                     check(project.SetCurrentTimeline(saved),'无法恢复导出前选中的时间线')
         def cleanup(record):
             guard()
+            check(not record.get('music_pending'),'整段配乐副本交接未完成，保留现场，禁止自动撤回')
             uid=record.get('timeline_uid')
             if uid:
                 check(uid not in baseline['timelines'] or record.get('phase')=='building','拒绝撤回已有完成时间线')
@@ -403,6 +411,10 @@ def append(job,work,prepared,on_episode,single):
                 if item:
                     check(item.GetName()==record.get('timeline_name'),'未完成时间线已改名，保留人工状态并停止自动撤回')
                     verify_bin(item,record)
+                    if record.get('music_binding'):
+                        from native.volume_keys import check_unused
+                        verify_retry_cleanup(project,record)
+                        check_unused(project,item)
                     guard()
                     check(pool.DeleteTimelines([item]),'无法撤回本次未完成时间线')
             folder_id=record.get('folder_uid')
@@ -559,7 +571,24 @@ def append(job,work,prepared,on_episode,single):
                 save_journal()
                 def register(kind,item):
                     guard()
-                    if kind=='folder':
+                    if kind=='music_candidate':
+                        candidate=item.GetUniqueId()
+                        draft=record.get('timeline_uid')
+                        check(draft and draft in owned_timelines and candidate and candidate not in owned_timelines
+                              and candidate not in baseline['timelines'] and not record.get('music_pending'),
+                              '整段配乐副本缺少新的独立身份')
+                        record['music_pending']=dict(draft=draft,candidate=candidate)
+                    elif kind=='music_commit':
+                        candidate=item.GetUniqueId()
+                        draft=record.get('timeline_uid')
+                        check(record.get('music_pending')==dict(draft=draft,candidate=candidate)
+                              and item.GetName()==number and draft in owned_timelines,
+                              '整段配乐最终身份与本集记录不符')
+                        record.update(timeline_uid=candidate,timeline_name=number,
+                                      music_binding=record.pop('music_pending'))
+                        owned_timelines.remove(draft)
+                        owned_timelines.add(candidate)
+                    elif kind=='folder':
                         check(item.GetUniqueId() not in baseline['media']['folders'],'拒绝接管已有媒体夹')
                         record.update(folder_uid=item.GetUniqueId(),folder_name=item.GetName())
                         owned_folders[item.GetUniqueId()]=item

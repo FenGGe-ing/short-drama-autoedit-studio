@@ -269,11 +269,16 @@ class EditCopy:
         self.review_markers={}
         self.audio_review_receipt=None
         self.import_events=[]
+        self.curve_pending=False
+        self.curve_transfer=None
+        self.curve_rows=None
 
     def register(self,phase,*,result=None):
         entry=dict(state=phase,job_id=self.job_id,project_id=self.project_id,
               source_timeline_id=self.source_id,timeline_id=self.draft_id,
               timeline_name=self.final_name if phase in ('saving','completed') else self.draft_name)
+        if self.curve_transfer:
+            entry['music_curve_transfer']=self.curve_transfer
         if phase=='completed':
             entry.update(result=result,source_timeline_name=self.source_name)
         write(self.work/'副本记录.json',entry)
@@ -395,7 +400,8 @@ class EditCopy:
             inserted=(uid,item)
 
         try:
-            item=clips.append(draft,pool,source,row,facts,guard=guard,on_insert=own,allow_fade_review=True)
+            item=clips.append(draft,pool,source,row,facts,guard=guard,on_insert=own,
+                              allow_fade_review='gain_envelope' not in row)
             check(inserted and item.GetUniqueId()==inserted[0],'写入返回的音频片段身份不符')
             return item
         finally:
@@ -481,11 +487,19 @@ class EditCopy:
                 sources,facts,resolved,events=prepare(dict(self.job,**evidence.get('sfx_context',{})),
                                                        self.work,specs,library,load,context)
                 specs=[s for s in resolved if s is not None]
+                curve_notice=''
+                if self.include_music:
+                    from score_keyframes import compact_for_copy
+                    specs,curve_notice=compact_for_copy(app,pool,specs,facts,state,
+                        verified_clock=evidence.get('verified_score_clock',False))
                 summary=evidence.get('selection_summary',{})
                 skipped=sum(e['action']=='skip' for e in events)
                 if events and 'sfx' in summary:
                     summary=dict(summary,sfx=dict(summary['sfx'],planned=summary['sfx']['planned']-skipped))
                 details=result_details(summary,specs)
+                if curve_notice:
+                    details['music_note']='。'.join(filter(None,[details.get('music_note'),curve_notice]))
+                    details['music_keyframe_notice']=curve_notice
                 if events:
                     self.import_events=events
                     notice=f'音效导入替补 {len(events)-skipped} 处，跳过 {skipped} 处'
@@ -498,6 +512,13 @@ class EditCopy:
                 guard()
                 rows=native_rows(specs,facts,state,dict(self.selection,remove=selected_removals),
                                  attacks=evidence.get('native_attacks'))
+                curve_count=sum('gain_envelope' in spec for spec in specs)
+                if curve_count:
+                    from native import volume_keys
+                    check(curve_count==sum('gain_envelope' in row for row in rows),'原生配乐曲线映射不完整')
+                    for row in rows:
+                        if 'gain_envelope' in row:
+                            volume_keys.key_points(row)
                 slots={row['track'] for row in rows}
                 guard()
                 before_remove,items=inspect(project,draft)
@@ -536,6 +557,15 @@ class EditCopy:
                 self.verify_source(manager,project,source,self.draft_id,'源时间线在写入期间发生变化')
                 _select_timeline(project,draft,self.source_id,'无法选择待保存的配乐音效副本',manager=manager)
                 guard()
+                if curve_count:
+                    from score_keyframes import replace_for_copy
+                    self.progress.publish('writing','正在核对配乐音量关键帧与原有剪点',91)
+                    draft,receipt=replace_for_copy(self,app,manager,project,source,draft,bins,rows,facts,
+                                                   _select_timeline)
+                    details.update(music_keyframed_clips=receipt['clips'],music_keyframes=receipt['keyframes'])
+                    notice=f"{receipt['clips']} 个配乐片段使用了 {receipt['keyframes']} 个音量关键帧"
+                    details['music_note']='。'.join(filter(None,[details.get('music_note'),notice]))
+                    guard()
                 if audio_review:
                     self.audio_review_receipt=markers.apply_audio_review(draft,audio_review.get('review_issues',()),
                         guard,on_added=self.review_markers.__setitem__)
@@ -564,6 +594,12 @@ class EditCopy:
                     if row.get('sfx_reference')=='original':
                         check(item.GetUniqueId()==row['sfx_item_uid'],'保存后音效原文件的引用位置发生变化')
                     clips.validate(item,draft,row,facts[clips.file_key(row['path'])])
+                if curve_count:
+                    from score_keyframes import added_rows
+                    added_rows(saved,self,rows)
+                    self.active_guard(manager,permit_cancel=False)
+                    volume_keys.verify_timeline(draft,rows,app.EXPORT_DRT)
+                    self.active_guard(manager,permit_cancel=False)
                 self.verify_source(manager,project,source,self.draft_id,'保存后源时间线读回有变化')
                 _select_timeline(project,draft,self.source_id,'副本已保存，无法定位到副本',manager=manager)
                 result=dict(project_id=self.project_id,source_timeline_id=self.source_id,
@@ -581,13 +617,13 @@ class EditCopy:
                 interrupted=True
                 raise
             finally:
-                if not self.saved and not interrupted:
+                if not self.saved and not interrupted and not self.curve_pending:
                     _restore_selection(manager,project,previous,{self.source_id,self.draft_id})
 
     def rollback(self):
         from score_timeline import UnsafeScoreEdit,fingerprint,inspect,project_timeline,verify_preserved
 
-        if self.saved or not self.draft_id:
+        if self.saved or self.curve_pending or not self.draft_id:
             return
         if not hasattr(self,'draft_fingerprint'):
             raise UnsafeScoreEdit('副本初始状态未经核对，已保留该时间线')
@@ -608,12 +644,21 @@ class EditCopy:
                     for row in track['items']:
                         if row['uid'] in self.added:
                             check(row==self.written.get(row['uid']), '副本新增片段已有人手修改，保留该时间线')
+                if self.curve_rows:
+                    from native import volume_keys
+                    volume_keys.verify_timeline(draft,self.curve_rows,app.EXPORT_DRT)
                 project,draft=project_timeline(manager,self.project_id,self.draft_id)
                 check(draft.GetName()==self.draft_name and fingerprint(inspect(project,draft)[0])==fingerprint(state),
                       '工作副本在回收前已有变化，已保留')
                 target=previous if previous_id not in (None,self.draft_id) else project_timeline(
                     manager,self.project_id,self.source_id)[1]
                 _select_timeline(project,target,self.draft_id,'无法离开待回收的工作副本',manager=manager)
+                if self.curve_rows:
+                    from score_keyframes import check_retirement
+                    check(self.draft_id==self.curve_transfer['candidate_uid']!=self.source_id,
+                          '曲线副本身份与登记不符，已保留')
+                    check_retirement(project,draft,self.draft_id,self.curve_transfer['candidate_media_uid'],
+                                     self.draft_name)
                 project_timeline(manager,self.project_id,self.draft_id)
                 _require_current(project,_timeline_id(target),'达芬奇已切换时间线，未完成副本已保留')
                 check(not project.IsRenderingInProgress(),'达芬奇正在渲染，未完成副本已保留')
@@ -705,6 +750,9 @@ def run_item(editor,library):
     write(plan_path,dict(audio=specs,report=report))
     if editor.include_music:
         plan=report['music_plan']
+        clock=report.get('score_evidence',{})
+        evidence['verified_score_clock']=(clock.get('audio_method')=='resolve_reference'
+                                          and str(clock.get('native_fps')) in ('25','25.0'))
         gaps=plan['coverage']['uncovered_frames']
         # A one-frame tail after retained sound cannot hold its own fade.
         # Keep the earlier valid score, never clear existing music for an empty plan.
@@ -719,6 +767,10 @@ def run_item(editor,library):
     editor.cancel()
     progress.publish('preparing_write','正在核对副本、轨位和素材文件',70)
     result,specs=editor.apply(evidence,specs)
+    if result.get('music_keyframe_notice'):
+        report['warnings'].append(result['music_keyframe_notice'])
+    if result.get('music_keyframes'):
+        report['music_keyframes']=dict(clips=result['music_keyframed_clips'],keyframes=result['music_keyframes'])
     if getattr(editor,'import_events',None):
         report['sfx_import_events']=editor.import_events
         report['warnings'].extend(event['message'] for event in editor.import_events)
