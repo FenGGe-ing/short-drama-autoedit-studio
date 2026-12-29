@@ -35,7 +35,6 @@ class IncrementalTests(unittest.TestCase):
         self.two = self.root / 'b/2.wav'
         self.one.write_bytes(b'one')
         self.two.write_bytes(b'two')
-        self.enterContext(patch.object(idx, '_reference', return_value={}))
         self.analysis = self.enterContext(patch.object(idx, 'analyze_audio', side_effect=decode))
         self.library = self.open()
         self.add(self.root)

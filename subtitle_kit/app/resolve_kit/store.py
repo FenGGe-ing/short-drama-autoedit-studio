@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import json
 import sqlite3
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from .config import DATA_DIR, ProfileConfig
 
 
 class KitStore:
+    SAVE_IDENTITY = ('project_id', 'source_timeline_id', 'timeline_id', 'job_id', 'stage')
+
     def __init__(self, db_path: Optional[Path] = None):
         self.db_path = db_path or (DATA_DIR / "kit.sqlite")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,6 +80,8 @@ class KitStore:
                     PRIMARY KEY (job_id, ep_key),
                     FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
                 );
+                CREATE INDEX IF NOT EXISTS pending_saves ON episodes(job_id, ep_key)
+                    WHERE json_type(result_json, '$.save_unconfirmed') IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS cues (
                     job_id TEXT NOT NULL,
                     ep_key TEXT NOT NULL,
@@ -256,6 +261,7 @@ class KitStore:
             rows = conn.execute(
                 """
                 SELECT job_id, kind, status, commit_mode, summary_json, error, created_at, updated_at,
+                       CASE WHEN json_valid(params_json) THEN json_extract(params_json, '$.project_id') END AS project_id,
                        CASE WHEN json_valid(params_json) THEN
                            CASE WHEN json_type(params_json, '$.project_name') = 'text'
                                 THEN json_extract(params_json, '$.project_name') END
@@ -268,6 +274,7 @@ class KitStore:
                 "job_id": r["job_id"],
                 "kind": r["kind"],
                 "status": r["status"],
+                "project_id": r["project_id"],
                 "project_name": r["project_name"],
                 "commit_mode": r["commit_mode"],
                 "summary": json.loads(r["summary_json"]),
@@ -278,6 +285,104 @@ class KitStore:
             for r in rows
         ]
 
+    @staticmethod
+    def _related_timeline_ids(row: sqlite3.Row, result: dict, lock: dict[str, str]) -> list[str]:
+        pending = result['save_unconfirmed']
+        related = pending.get('related_timeline_ids', [])
+        if not isinstance(related, list) or not all(isinstance(uid, str) and uid.strip() for uid in related):
+            raise ValueError('待确认保存记录中的关联时间线标识无效。')
+        if not related and lock['stage'] == 'endframe':
+            # Older jobs did not snapshot the writer input on the exception.
+            # A current plan is direct evidence. In the combined pipeline only,
+            # the verified subtitle output also identifies the tail source.
+            plan = json.loads(row['plan_json'])
+            tail = plan.get('endframe') or {}
+            source = None
+            if not plan.get('endframe_source_changed') and tail.get('project_id', lock['project_id']) == lock['project_id']:
+                source = tail.get('timeline_id')
+            if not source and row['kind'] == 'pipeline':
+                subtitle = result.get('subtitle') or {}
+                if subtitle.get('project_id', lock['project_id']) == lock['project_id']:
+                    source = subtitle.get('timeline_id')
+            if source:
+                if not isinstance(source, str) or not source.strip():
+                    raise ValueError('无法核对历史尾帧底片标识。')
+                related = [source]
+        return [uid for uid in dict.fromkeys(related) if uid not in (lock['source_timeline_id'], lock['timeline_id'])]
+
+    @staticmethod
+    def _pending_saves(conn: sqlite3.Connection):
+        # The durable episode result is the sole authority, including pre-upgrade
+        # jobs. Never derive protection from a page of recent jobs or UI state.
+        # A validation traceback can retain a partially read cursor past conn.close().
+        with closing(conn.execute("""
+            SELECT e.job_id, e.ep_key, e.timeline_id, e.result_json, e.plan_json, j.kind,
+                   json_extract(j.params_json, '$.project_id') AS project_id
+              FROM episodes e JOIN jobs j ON j.job_id=e.job_id
+             WHERE json_type(e.result_json, '$.save_unconfirmed') IS NOT NULL
+             ORDER BY e.job_id, e.ep_key
+        """)) as rows:
+            for row in rows:
+                result = json.loads(row['result_json'])
+                pending = result['save_unconfirmed']
+                if not isinstance(pending, dict) or pending.get('stage') not in ('subtitle', 'endframe'):
+                    raise ValueError('待确认保存记录无效，不能确认写入安全。')
+                lock = dict(project_id=row['project_id'], source_timeline_id=row['timeline_id'],
+                            timeline_id=pending.get('timeline_id'), job_id=row['job_id'],
+                            stage=pending['stage'], message=pending.get('message'))
+                if not all(isinstance(v, str) and v.strip() for v in lock.values()):
+                    raise ValueError('待确认保存记录缺少工程或时间线标识，请先核对任务库。')
+                if related := KitStore._related_timeline_ids(row, result, lock):
+                    lock['related_timeline_ids'] = related
+                yield lock, row['ep_key'], result
+
+    def save_unconfirmed_locks(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            return [lock for lock, _, _ in self._pending_saves(conn)]
+
+    @staticmethod
+    def job_outcome(episodes: list[dict]) -> tuple[str, dict]:
+        counts = {s: sum(e['status'] == s for e in episodes) for s in ('completed', 'review', 'failed', 'cancelled')}
+        state = ('review' if counts['review'] else 'failed' if counts['failed'] or not episodes
+                 else 'cancelled' if counts['cancelled'] else 'completed')
+        return state, {
+            **counts, 'total': len(episodes),
+            'error_count': sum(ep['audit'].get('error_count', 0) for ep in episodes),
+            'warn_count': sum(ep['audit'].get('warn_count', 0) for ep in episodes),
+        }
+
+    def acknowledge_save(self, identity: dict[str, str], check_project: Callable[[], None]) -> bool:
+        """Consume exactly one live identity and record the decision in the same transaction."""
+        with self._connect() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            matches = [(key, result) for lock, key, result in self._pending_saves(conn)
+                       if {k: lock[k] for k in self.SAVE_IDENTITY} == identity]
+            if len(matches) != 1 or conn.execute(
+                "SELECT 1 FROM jobs WHERE status IN ('pending','queued','running','committing') LIMIT 1"
+            ).fetchone():
+                return False
+            key, result = matches[0]
+            job_id, now = identity['job_id'], time.time()
+            result['save_acknowledged'] = {
+                **identity, 'acknowledged_at': datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                'evidence': result.pop('save_unconfirmed'),
+            }
+            message = '已由用户人工核对，本集已终止，不再写入。'
+            conn.execute("""UPDATE episodes SET status='cancelled', result_json=?, error=?, updated_at=?
+                            WHERE job_id=? AND ep_key=?""",
+                         (json.dumps(result, ensure_ascii=False), message, now, job_id, key))
+            state, report = self.job_outcome([
+                dict(status=row['status'], audit=json.loads(row['audit_json'])) for row in conn.execute(
+                    'SELECT status, audit_json FROM episodes WHERE job_id=?', (job_id,))])
+            conn.execute('UPDATE jobs SET status=?, summary_json=?, error=NULL, updated_at=? WHERE job_id=?',
+                         (state, json.dumps(report), now, job_id))
+            event = dict(type='episode', job_id=job_id, ep_key=key, stage='save_acknowledged',
+                         status='cancelled', message=message, error=message)
+            conn.execute('INSERT INTO job_events(job_id,payload_json,created_at) VALUES(?,?,?)',
+                         (job_id, json.dumps(event, ensure_ascii=False), now))
+            check_project()  # Roll back the decision as well as its evidence if identity changed.
+            return True
+
     def delete_jobs(self, job_ids: list[str], active_statuses: set[str]) -> tuple[list[str], list[str]]:
         placeholders = ",".join("?" for _ in job_ids)
         with self._connect() as conn:
@@ -285,7 +390,12 @@ class KitStore:
             states = {row["job_id"]: row["status"] for row in conn.execute(
                 f"SELECT job_id, status FROM jobs WHERE job_id IN ({placeholders})", job_ids,
             )}
-            blocked = [job_id for job_id in job_ids if states.get(job_id) in active_statuses]
+            protected = {row[0] for row in conn.execute(f"""
+                SELECT DISTINCT job_id FROM episodes WHERE job_id IN ({placeholders}) AND
+                    (json_type(result_json, '$.save_unconfirmed') IS NOT NULL OR
+                     json_type(result_json, '$.save_acknowledged') IS NOT NULL)
+            """, job_ids)}
+            blocked = [job_id for job_id in job_ids if states.get(job_id) in active_statuses or job_id in protected]
             if blocked:
                 return [], blocked
             conn.execute(f"DELETE FROM jobs WHERE job_id IN ({placeholders})", job_ids)
@@ -349,7 +459,7 @@ class KitStore:
         output: tuple[str, str, str, str] | None = None,
     ) -> None:
         with self._connect() as conn:
-            conn.execute(
+            written = conn.execute(
                 """
                 INSERT INTO episodes (job_id, ep_key, timeline_id, timeline_name, status, fps, plan_json, audit_json, result_json, error, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -361,6 +471,8 @@ class KitStore:
                     result_json=excluded.result_json,
                     error=excluded.error,
                     updated_at=excluded.updated_at
+                WHERE json_type(episodes.result_json, '$.save_unconfirmed') IS NULL
+                  AND json_type(episodes.result_json, '$.save_acknowledged') IS NULL
                 """,
                 (
                     job_id,
@@ -376,6 +488,8 @@ class KitStore:
                     time.time(),
                 ),
             )
+            if written.rowcount != 1:
+                raise RuntimeError('该集保存核对记录已锁定，不允许覆盖。')
             if cues is not None:
                 self._replace_cues(conn, job_id, ep_key, cues)
             if output is not None:

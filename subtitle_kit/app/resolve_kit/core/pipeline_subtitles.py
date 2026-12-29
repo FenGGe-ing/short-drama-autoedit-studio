@@ -1088,7 +1088,7 @@ def _continuous_cut(cut: int, left: dict, right: dict, wave: dict, fps: float, e
     if (abs(left["end_sec"] - onset) > 1e-6
             or not edge + .005 - 1e-9 <= onset < (cut + 1) / fps - 1e-9
             or any(len(t["text"]) != 1 or not "\u4e00" <= t["text"] <= "\u9fff"
-                   or not .06 <= t["end_sec"] - t["start_sec"] <= .30 for t in (left, right))):
+                   or not .06 - 1e-9 <= t["end_sec"] - t["start_sec"] <= .30 + 1e-9 for t in (left, right))):
         return cut
 
     # Exclude islands separated by silence, weak detections, and the start of a new voice.
@@ -1141,24 +1141,42 @@ def _retime_joined_cues(cues: list[dict], tokens: list[dict], wave: dict, fps: f
         pos += len(token["text"])
     script = "\n".join(script_lines)
     plain = clean_subtitle_text(script)
+
+    def eligible(cue):
+        return cue.get("source") in {"asr", "script"} and not cue.get("_script_issues")
+
     pos = 0
-    for left, right in zip(cues, cues[1:]):
+    for index, (left, right) in enumerate(zip(cues, cues[1:])):
         pos += len(left["text"])
         at = offsets.get(pos)
         cut = right["start_frame"]
         if (not at or pos in protected or left["end_frame"] != cut
                 or cut - left["start_frame"] < min_frames or right["end_frame"] - cut <= min_frames
-                or min(len(left["text"]), len(right["text"])) < 3
-                or any(c.get("source") not in {"asr", "script"} or c.get("_script_issues")
-                       for c in (left, right))):
+                or len(left["text"]) < 2 or len(right["text"]) < 3 or not eligible(left) or not eligible(right)):
             continue
-        anchor = left["text"][-3:] + right["text"][:3]
+        # A two-character outgoing cue can still have a complete six-character
+        # anchor. Borrow context, never time, from an uninterrupted automatic cue.
+        short = len(left["text"]) == 2
+        if short:
+            if not index or pos - 2 in protected:
+                continue
+            previous = cues[index - 1]
+            if (not eligible(previous) or not previous["text"]
+                    or previous["end_frame"] != left["start_frame"]):
+                continue
+        anchor = spoken[pos - 3:pos + 3]
         if (anchor not in script or plain.find(anchor) != plain.rfind(anchor)
                 or spoken.find(anchor) != spoken.rfind(anchor)
                 or tokens[at - 1]["text"] != left["text"][-1] or tokens[at]["text"] != right["text"][0]):
             continue
         value = _continuous_cut(cut, tokens[at - 1], tokens[at], wave, fps, ends)
-        if value > cut and right["end_frame"] - value >= min_frames:
+        # A short outgoing group needs the stronger two-band confirmation.
+        # A confirmed +2 also establishes +1; do not discard that partial
+        # frame merely because the incoming cue only has one spare frame.
+        if short and value != cut + 2:
+            continue
+        value = min(value, right["end_frame"] - min_frames)
+        if value > cut:
             left["end_frame"] = right["start_frame"] = value
 
 
@@ -2175,4 +2193,5 @@ class SubtitlePipeline:
             "preset_name": preset_name,
             **imported["verification"],
             **selection,
+            **({"restore_warning": imported["restore_warning"]} if imported.get("restore_warning") else {}),
         }

@@ -1,4 +1,4 @@
-"""Build cumulative updates from the frozen public portable inventory."""
+"""Build a cumulative folder against the sealed v0.4.0 + rc.14 delta inventories."""
 import argparse
 import hashlib
 import json
@@ -12,7 +12,8 @@ from zipfile import ZIP_DEFLATED, ZipFile
 SOURCE = Path(__file__).resolve().parents[1]
 RELEASES = SOURCE.parent/'发布'
 BASE_VERSION = '0.4.1-rc.14'
-BASELINE = RELEASES/f'自动剪辑工作台_v{BASE_VERSION}_免安装'
+BASELINE = RELEASES/f'自动剪辑工作台_v{BASE_VERSION}_累计增量包'
+HISTORICAL_PORTABLE = RELEASES/f'自动剪辑工作台_v{BASE_VERSION}_免安装'
 LAUNCHER = '自动剪辑.exe'
 LEGACY_VERSION = '0.1.0'
 LEGACY_BASELINE = RELEASES/'小吱自动剪辑优化版_0.1.0_免安装'
@@ -297,20 +298,23 @@ def build_backend_overlay(version, base, paths, *, comparison_base=None):
     return destination
 
 
-def build(version, base=None, *, components=None):
+def build(version, base=None, *, components=None, output_root=None, probe_runtime=None):
     """Build directly from the current source without copying the portable runtime."""
     if __package__:
         from .portable_delta import publish
     else:
         from portable_delta import publish
-    return publish(version.removeprefix('v'), base=base, components=components)
+    return publish(version.removeprefix('v'), base=base, components=components,
+                   output_root=output_root, probe_runtime=probe_runtime)
 
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version',help='目标版本，如 0.4.1-rc.15 或 0.4.2')
-    parser.add_argument('--base',type=Path,help=f'可选，核对 v{BASE_VERSION} 公测完整包的清单。默认使用独立存档。')
+    parser.add_argument('--base',type=Path,help=f'只读 v{BASE_VERSION} 累计增量包目录（含增量清单.json）；不是免安装版。')
     parser.add_argument('--components',type=Path,help='按包内相对路径归集的全部依赖变更，默认使用项目下的便携组件更新目录')
+    parser.add_argument('--output-root',type=Path,help='增量候选的独立输出父目录，不可放在基准或源码中')
+    parser.add_argument('--probe-runtime',type=Path,help='可选，明确指定可信独立验收环境探测配乐进程启动')
     parser.add_argument('--dependencies',type=Path,help='已有的本地运行组件目录')
     parser.add_argument('--subtitle-kit',type=Path)
     parser.add_argument('--backend-overlay', type=Path, metavar='EXE便携目录')
@@ -327,11 +331,12 @@ if __name__=='__main__':
         if any((args.ui_work, args.ui_overlay, args.score_work, args.score_overlay,
                 args.backend_overlay, args.backend_file, args.backend_comparison_base, args.previous_sha256,
                 args.dependencies, args.subtitle_kit)):
-            parser.error(f'累计更新固定以 v{BASE_VERSION} 公测完整包为基准，请移除旧版增量参数。')
-        build(args.version,args.base,components=args.components)
+            parser.error(f'累计更新固定以 v0.4.0 叠加 v{BASE_VERSION} 累计增量为基准，请移除旧版增量参数。')
+        build(args.version,args.base,components=args.components,output_root=args.output_root,
+              probe_runtime=args.probe_runtime)
         raise SystemExit(0)
-    if args.components:
-        parser.error(f'--components 仅用于以 v{BASE_VERSION} 为基准的累计更新。')
+    if args.components or args.output_root or args.probe_runtime:
+        parser.error(f'--components、--output-root 和 --probe-runtime 仅用于以 v{BASE_VERSION} 为基准的累计更新。')
     if (args.ui_work or args.score_work) and not args.ui_overlay:
         parser.error('--ui-work 和 --score-work 用于 --ui-overlay 联合更新')
     if args.previous_sha256 and (not args.ui_overlay or args.base or args.score_work or args.score_overlay

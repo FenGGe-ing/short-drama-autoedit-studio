@@ -311,7 +311,9 @@ def _attach_untimed(chars, *, require_timed_end=False, attached_end=False):
         if after < len(observed):
             neighbours.append((abs(chars[observed[after]].start - char.start),
                                chars[observed[after]].start, False))
-        tolerance = EPSILON if attached_end and after == len(observed) else 0.
+        # Decimal ASR timestamps such as 4.24 - 4.00 may exceed .24 by
+        # rounding alone. Only an independently verified tail gets more slack.
+        tolerance = EPSILON if attached_end and after == len(observed) else 1e-9
         if not neighbours or min(neighbours)[0] > MAX_UNTIMED_NEIGHBOUR_SEC + tolerance:
             dropped.append(char)
             continue

@@ -3122,7 +3122,7 @@ class DesktopApi:
 
     def subtitle_workspace(self, action, payload=None):
         browsing = {"overview", "timeline_details", "parse_script"}
-        writes = {"start", "commit", "retry", "adjust_tail"}
+        writes = {"start", "commit", "retry", "adjust_tail", "acknowledge_save"}
         actions = browsing | writes | {"poll", "recent", "cancel", "cues", "save_cue", "thumb"}
         if action not in actions or (payload is not None and not isinstance(payload, dict)):
             return {"ok": False, "busy": self._subtitle_busy(), "error": "字幕尾帧操作参数无效。"}

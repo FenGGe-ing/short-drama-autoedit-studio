@@ -67,12 +67,13 @@ class BridgePackagingTests(unittest.TestCase):
         self.assertEqual(full["files"][KEY], primary[KEY])
 
     def test_cumulative_update_refreshes_both_rc14_manifests(self):
-        reference = portable_delta.baseline()
-        files = {**self.files, Path(reference["launcher"]): b"launcher", Path("ui_dist/index.html"): b"entry",
-                 portable_delta.WEBVIEW2_MODULE: ROOT / portable_delta.WEBVIEW2_MODULE}
-        receipt = portable_delta.stage(self.folder, "0.4.1-rc.20", reference, files)
-        self.assertEqual(receipt["files"][KEY], build_release.info(self.dll))
-        self.assert_manifests(self.folder / "更新文件")
+        reference = dict(product='自动剪辑工作台', files={})
+        changes = {k.as_posix(): build_release.info(v) for k, v in self.files.items()}
+        inventories = portable_delta.updated_inventories(reference, '0.4.1-rc.20', changes, {})
+        primary = json.loads(inventories[build_release.MANIFEST])
+        full = json.loads(inventories[portable_delta.FULL_MANIFEST])
+        self.assertEqual(primary[KEY], build_release.info(self.dll))
+        self.assertEqual(full['files'][KEY], primary[KEY])
 
     @staticmethod
     def fake_launcher(folder, icon):

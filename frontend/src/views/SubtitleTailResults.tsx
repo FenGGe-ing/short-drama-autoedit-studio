@@ -9,10 +9,25 @@ import {
 } from "@/lib/subtitleWorkspace";
 import type { SubtitleWorkspaceState } from "@/store/subtitleWorkspace";
 import { useAppStore } from "@/store/appStore";
+import { acknowledged } from "@/store/subtitleSaveLocks";
 
 function canWriteTail(job: SubtitleJob, episode: SubtitleEpisode) {
   return job.kind !== "subtitles" && episode.status === "review" && !episode.result.endframe &&
     (episode.plan.endframe.freeze_duration !== undefined || (job.kind === "pipeline" && episode.result.subtitle));
+}
+
+// The progress line is transient. Both writes can publish a warning for the same
+// episode, even when a later poll contains only progress for another episode.
+function restoreWarnings(job: SubtitleJob) {
+  return job.episodes.flatMap((item, index) => (["subtitle", "endframe"] as const).flatMap(stage => {
+    if ((acknowledged(job, item) ?? item.result.save_unconfirmed)?.stage === stage) return [];
+    const warning = item.result[stage]?.restore_warning?.trim();
+    if (!warning) return [];
+    const label = stage === "subtitle" ? "字幕" : "尾帧";
+    const message = warning.includes("已保存") && warning.includes("勿重复写入")
+      ? warning : `已保存，请勿重复写入。${warning}`;
+    return [{ key: `${item.ep_key}:${stage}`, source: `${index + 1}. ${item.timeline_name} · ${label}`, message }];
+  }));
 }
 
 function timeLabel(frame: number, fps: number) {
@@ -144,8 +159,19 @@ export function SubtitleTailResults({ workspace, job }: { workspace: SubtitleWor
   const [episodeId, setEpisodeId] = useState("");
   const disabled = workspace.busy || workspace.pending || workspace.writesBlocked || runtime.busy;
   const episode = job.episodes.find((item) => item.ep_key === episodeId) ?? job.episodes[0];
-  const subtitleKeys = job.episodes.filter((item) => item.can_commit_subtitle).map((item) => item.ep_key);
-  const tailKeys = job.episodes.filter((item) => canWriteTail(job, item)).map((item) => item.ep_key);
+  const warnings = restoreWarnings(job);
+  const unconfirmed = job.episodes.flatMap((item, index) => {
+    const save = !acknowledged(job, item) && item.result.save_unconfirmed;
+    return save ? [{ key: item.ep_key, source: `${index + 1}. ${item.timeline_name}`, save }] : [];
+  });
+  const reviewed = episode && acknowledged(job, episode);
+  const pendingSave = reviewed?.evidence ?? episode?.result.save_unconfirmed;
+  const locked = episode && workspace.blockedEpisodes.has(episode.ep_key);
+  const savedSubtitle = pendingSave?.stage !== "subtitle" && episode?.result.subtitle;
+  const savedTail = pendingSave?.stage !== "endframe" && episode?.result.endframe;
+  const writable = job.episodes.filter(item => !workspace.blockedEpisodes.has(item.ep_key));
+  const subtitleKeys = writable.filter((item) => item.can_commit_subtitle).map((item) => item.ep_key);
+  const tailKeys = writable.filter((item) => canWriteTail(job, item)).map((item) => item.ep_key);
   const write = (stage: WriteStage, episodes: string[]) =>
     workspace.changeJob("commit", { job_id: job.job_id, episodes, stage });
   const mode = SUBTITLE_MODES.find((item) => item.value === job.kind)?.label;
@@ -171,6 +197,27 @@ export function SubtitleTailResults({ workspace, job }: { workspace: SubtitleWor
         </option>)}
       </select>
     </label>}
+    {unconfirmed.length > 0 && <div role="alert" aria-label="保存结果待人工确认" data-selectable="true"
+      className="min-w-0 rounded-[16px] border border-[var(--status-danger-border)] bg-[var(--status-danger-bg)] px-3 py-2.5">
+      <h3 className="text-[13px] font-semibold text-[var(--status-danger)]">保存结果待人工确认</h3>
+      <p className="mt-1 text-[12.5px]">无法确认以下时间线是否保存成功。请在达芬奇中核对，勿重复写入。其他集仍可单独处理。</p>
+      <ul className="studio-scroll mt-1 max-h-[180px] space-y-1.5 overflow-y-auto text-[12.5px] [overflow-wrap:anywhere]">
+        {unconfirmed.map(({ key, source, save }) => <li key={key}>
+          <span className="font-medium">{source} · {save.stage === "subtitle" ? "字幕" : "尾帧"}：</span>
+          {save.timeline_name}{save.timeline_id && `（ID ${save.timeline_id}）`}
+          {save.message && <p>{save.message}</p>}
+        </li>)}
+      </ul>
+    </div>}
+    {warnings.length > 0 && <div role="status" aria-label="写入后恢复提醒" data-selectable="true"
+      className="min-w-0 rounded-[16px] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2.5">
+      <h3 className="text-[13px] font-semibold text-[var(--status-warning)]">达芬奇未能完全恢复写入前的状态</h3>
+      <ul className="studio-scroll mt-1 max-h-[180px] space-y-1.5 overflow-y-auto text-[12.5px] [overflow-wrap:anywhere]">
+        {warnings.map(({ key, source, message }) => <li key={key}>
+          <span className="font-medium">{source}：</span>{message}
+        </li>)}
+      </ul>
+    </div>}
     <div className="studio-scroll max-h-[220px] space-y-1.5 overflow-y-auto">
       {job.episodes.map((item) => <Button key={item.ep_key} size="sm" aria-pressed={item === episode}
         material={item === episode ? "tinted" : "clear"} onClick={() => setEpisodeId(item.ep_key)}
@@ -180,9 +227,11 @@ export function SubtitleTailResults({ workspace, job }: { workspace: SubtitleWor
           {Boolean(item.audit?.warn_count || item.audit?.error_count) && <Badge tone="warning" className="shrink-0">
             {(item.audit.warn_count ?? 0) + (item.audit.error_count ?? 0)} 项复核
           </Badge>}
-          <Badge className="shrink-0" tone={item.status === "completed" ? "success" : item.status === "failed" ? "danger" : "neutral"}>
-            {SUBTITLE_STATES[item.status] || item.status}
-          </Badge>
+          {acknowledged(job, item) ? <Badge className="shrink-0" tone="neutral">已核对终止</Badge> :
+            workspace.blockedEpisodes.has(item.ep_key) ? <Badge className="shrink-0" tone="danger">待人工确认</Badge> :
+            <Badge className="shrink-0" tone={item.status === "completed" ? "success" : item.status === "failed" ? "danger" : "neutral"}>
+              {SUBTITLE_STATES[item.status] || item.status}
+            </Badge>}
         </span>
       </Button>)}
     </div>
@@ -195,19 +244,25 @@ export function SubtitleTailResults({ workspace, job }: { workspace: SubtitleWor
       </p>}
       {episode.plan.subtitle?.warnings?.map((warning, i) =>
         <p key={i} className="break-words text-[12px] text-[var(--text-secondary)]">{warning}</p>)}
-      {(episode.result.subtitle || episode.result.endframe) && <div className="space-y-1 text-[12px] text-[var(--text-secondary)]">
-        {episode.result.subtitle && <p>已写入 {episode.result.subtitle.written_cues ?? 0} 条字幕 · {episode.result.subtitle.timeline_name || "媒体池「字幕创建」"}
-          {episode.result.subtitle.review_markers !== undefined && ` · 时间线复核标记 ${episode.result.subtitle.review_markers} 个`}
+      {(savedSubtitle || savedTail) && <div className="space-y-1 text-[12px] text-[var(--text-secondary)]">
+        {savedSubtitle && <p>已写入 {savedSubtitle.written_cues ?? 0} 条字幕 · {savedSubtitle.timeline_name || "媒体池「字幕创建」"}
+          {savedSubtitle.review_markers !== undefined && ` · 时间线复核标记 ${savedSubtitle.review_markers} 个`}
         </p>}
-        {episode.result.endframe && <p>尾帧已制作 · {episode.result.endframe.timeline_name || "媒体池「尾帧制作」"}</p>}
+        {savedTail && <p>尾帧已制作 · {savedTail.timeline_name || "媒体池「尾帧制作」"}</p>}
       </div>}
-      {episode.error && <p role="status" className="text-[12.5px] text-[var(--text-secondary)]">{episode.error}</p>}
-      {(episode.can_retry_endframe || ["failed", "cancelled"].includes(episode.status)) &&
+      {episode.error && episode.error !== pendingSave?.message && <p role="status" className="text-[12.5px] text-[var(--text-secondary)]">{episode.error}</p>}
+      {reviewed && <p role="status" className="text-[12.5px] [overflow-wrap:anywhere]">
+        {reviewed.stage === "subtitle" ? "字幕" : "尾帧"}已人工核对，本集已终止，仅供查阅。核对不判定保存是否成功，不会再次写入。
+        目标 ID {reviewed.timeline_id} · {reviewed.acknowledged_at}
+      </p>}
+      {!locked && (episode.can_retry_endframe || ["failed", "cancelled"].includes(episode.status)) &&
         <Button size="xs" disabled={disabled} onClick={() => workspace.changeJob("retry", { job_id: job.job_id, episode: episode.ep_key })}>
           <RotateCcw className="size-3.5" /> {episode.can_retry_endframe ? "重试尾帧" : "重试本集"}
         </Button>}
-      <SubtitleReview job={job} episode={episode} workspace={workspace} />
-      <TailReview job={job} episode={episode} workspace={workspace} disabled={disabled} />
+      {!locked && <>
+        <SubtitleReview job={job} episode={episode} workspace={workspace} />
+        <TailReview job={job} episode={episode} workspace={workspace} disabled={disabled} />
+      </>}
     </div>}
   </StudioGlassCard>;
 }

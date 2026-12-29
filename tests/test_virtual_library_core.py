@@ -1,4 +1,6 @@
 """Isolated virtual library lifecycle, failure, provenance and desktop integration."""
+from contextlib import closing
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -18,7 +20,7 @@ import wave
 
 APP = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(APP), str(APP / "engine")]
-from engine import virtual_library as lib, virtual_library_index as index, virtual_library_store as store
+from engine import library_reference, virtual_library as lib, virtual_library_index as index, virtual_library_store as store
 
 
 def digest(data):
@@ -51,7 +53,8 @@ class IndexTests(unittest.TestCase):
         self.audio = self.root / "录音"
         self.audio.mkdir()
         self.lib = self.machine()
-        self.reference = self.enterContext(patch.object(index, "_reference", return_value={}))
+        self.retired = self.app / 'engine/library_reference_v1.json.gz'
+        self.enterContext(patch.object(library_reference, 'REFERENCE_PATH', self.retired))
         self.decode = self.enterContext(patch.object(index, "analyze_audio", side_effect=decoded))
 
     def machine(self, name=None):
@@ -166,12 +169,188 @@ class IndexTests(unittest.TestCase):
             self.decode.assert_not_called()
             self.assertEqual(hashing.call_count, 3)
 
+    @staticmethod
+    def write_catalogue(path, records):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = gzip.compress(json.dumps(dict(schema_version=1, records=records)).encode())
+        path.write_bytes(raw)
+        return raw
+
+    def import_catalogue(self, records):
+        with store.writer(self.app) as db:
+            store.merge_hints(db, [dict(sha256=sha, kind=row['kind'], source='reference', analysis={})
+                                   for sha, row in records.items()])
+        cache = store.index_path(self.app).with_name(store.IMPORT_CACHE)
+        self.write_catalogue(cache, records)
+        return cache
+
+    def published(self, path):
+        with store.reader(self.app) as db:
+            return tuple(db.execute('SELECT kind,source,category FROM published WHERE path=?',
+                                    (str(path),)).fetchone())
+
+    def test_retired_catalogue_never_read_for_new_or_repeated_scans(self):
+        item = self.put('one.wav', b'one')
+        sha = digest(b'one')
+        for category in ('fixture', 'local edit'):
+            records = {sha: dict(canonical_sha256=sha, kind='sfx', category=category, duration_s=1)}
+            saved = self.write_catalogue(self.retired, records)
+            with patch.object(library_reference, 'load_reference', side_effect=AssertionError('retired cache opened')):
+                self.assertEqual(index._active_reference(None, self.app / 'missing'), {})
+                state = self.add() if category == 'fixture' else self.scan(full=True)
+                self.assertEqual(state['counts']['matched'], 0)
+                self.assertEqual(self.published(item), ('unknown', 'unknown', ''))
+                self.assertEqual(lib.get_candidates(self.app, 'sfx'), [])
+            self.assertEqual(self.retired.read_bytes(), saved)
+        self.assertEqual(item.read_bytes(), b'one')
+
+    def test_imported_hint_without_cache_beats_retired_reference_and_clear_stays_clear(self):
+        item = self.put('one.wav', b'one')
+        sha = digest(b'one')
+        row = dict(canonical_sha256=sha, kind='sfx', category='fixture', duration_s=1)
+        saved = self.write_catalogue(self.retired, {sha: row})
+        with store.writer(self.app) as db:
+            store.merge_hints(db, [dict(sha256=sha, kind='music', source='manual', analysis={})])
+        self.add()
+        self.assertEqual(self.published(item), ('music', 'imported', ''))
+        self.assertEqual(lib.get_candidates(self.app, 'music')[0]['path'], str(item))
+        self.assertTrue(self.lib.request('clear_imports')['ok'])
+        self.assertEqual(self.scan()['counts']['matched'], 0)
+        self.assertEqual(self.published(item), ('unknown', 'unknown', ''))
+        self.assertEqual(self.retired.read_bytes(), saved)
+
+    def test_only_active_import_cache_supplies_reference_until_cleared(self):
+        item = self.put('one.wav', b'one')
+        sha = digest(b'one')
+        row = dict(canonical_sha256=sha, kind='music', category='approved', duration_s=1)
+        saved = self.write_catalogue(self.retired, {sha: dict(row, kind='sfx', category='fixture')})
+        cache = self.import_catalogue({sha: row})
+        original = cache.read_bytes()
+        self.assertEqual(self.add()['counts']['matched'], 1)
+        self.assertEqual(self.published(item), ('music', 'reference', 'approved'))
+        self.decode.assert_not_called()
+        self.assertTrue(self.lib.request('clear_imports')['ok'])
+        self.assertEqual(self.scan(full=True)['counts']['matched'], 0)
+        self.assertEqual(self.published(item), ('unknown', 'unknown', ''))
+        self.assertEqual((self.retired.read_bytes(), cache.read_bytes()), (saved, original))
+
+    def legacy_library(self):
+        item = self.put('old.wav', b'old')
+        sha = digest(b'old')
+        stale = {sha: dict(canonical_sha256=sha, kind='sfx', category='fixture', duration_s=1)}
+        saved = self.write_catalogue(self.retired, stale)
+        with patch.object(index, '_active_reference', return_value=stale):
+            self.add()
+        self.lib.close()
+        # Restore the pre-upgrade published projection in the fixture only. The
+        # current publisher would not authorize a reference without an import.
+        with closing(sqlite3.connect(store.index_path(self.app))) as db, db:
+            self.assertEqual(db.execute('SELECT ref_kind FROM assets').fetchone(), ('sfx',))
+            db.execute("UPDATE published SET kind='sfx',source='reference',category='fixture'")
+            counts = dict.fromkeys(store.COUNTERS, 0)
+            counts.update(total=1, sfx=1, matched=1)
+            db.execute('UPDATE settings SET counts=?', (json.dumps(counts),))
+        return item, saved
+
+    def manual_exchange(self, item):
+        donor = self.machine('donor')
+        self.add(backend=donor)
+        self.assertTrue(donor.request('classify', dict(path=str(item), kind='music'))['ok'])
+        exchange = self.root / 'manual.json'
+        self.assertTrue(donor.request('export', selected_path=exchange)['ok'])
+        return exchange
+
+    def test_first_read_restart_incremental_import_and_clear_never_restore_retired_vote(self):
+        item, saved = self.legacy_library()
+        exchange = self.manual_exchange(item)
+        self.decode.reset_mock()
+        self.enterContext(patch.object(library_reference, 'load_reference', side_effect=AssertionError('old gzip')))
+        before = store.index_path(self.app).read_bytes()
+        self.assertEqual(lib.get_candidates(self.app, 'sfx'), [])
+        self.lib = self.machine()
+        with patch.object(index, 'maintain', side_effect=AssertionError('forced rescan')):
+            self.lib.start_maintenance()
+            state = settled(self.lib)
+        self.assertEqual((state['counts']['pending'], state['counts']['matched']), (1, 0))
+        self.assertEqual(self.lib.request('review')['total'], 1)
+        self.assertEqual(store.index_path(self.app).read_bytes(), before)
+        other = self.root / 'elsewhere'
+        other.mkdir()
+        (other / 'two.wav').write_bytes(b'two')
+        self.add(other)
+        self.assertEqual(self.published(item), ('unknown', 'unknown', ''))
+        response = self.lib.request('import', selected_path=exchange)
+        self.assertTrue(response['ok'], response)
+        self.assertIn('新增 1 条导入记录，跳过冲突 0 条', response['state']['message'])
+        self.assertEqual(self.published(item), ('music', 'imported', ''))
+        self.assertEqual(lib.get_candidates(self.app, 'sfx'), [])
+        self.assertEqual([r['path'] for r in lib.get_candidates(self.app, 'music')], [str(item)])
+        self.lib.close()
+        self.lib = self.machine()
+        self.assertEqual(self.published(item), ('music', 'imported', ''))
+        self.assertTrue(self.lib.request('clear_imports')['ok'])
+        self.assertEqual(self.published(item), ('unknown', 'unknown', ''))
+        self.assertEqual([c.args[0] for c in self.decode.call_args_list], [other / 'two.wav'])
+        self.assertEqual(self.scan()['counts']['pending'], 2)
+        self.assertEqual(lib.get_candidates(self.app, 'sfx'), [])
+        self.assertEqual((item.read_bytes(), self.retired.read_bytes()), (b'old', saved))
+
+    def test_new_reference_import_on_same_hash_and_failed_projection_rollback(self):
+        item, saved = self.legacy_library()
+        db_path = store.index_path(self.app)
+        with patch.object(store, 'publish', side_effect=sqlite3.OperationalError('fixture failure')):
+            with self.assertRaises(sqlite3.OperationalError), store.writer(self.app):
+                self.fail('failed refresh exposed a writer')
+        with closing(sqlite3.connect(db_path)) as db:
+            self.assertEqual(db.execute('SELECT ref_kind,ref_category FROM assets').fetchone(), ('sfx', 'fixture'))
+            self.assertEqual(db.execute('SELECT kind,source FROM published').fetchone(), ('sfx', 'reference'))
+        self.lib = self.machine()
+        sha = digest(b'old')
+        cache = self.import_catalogue({sha: dict(canonical_sha256=sha, kind='music', category='new', duration_s=1)})
+        self.assertEqual(self.published(item), ('music', 'imported', ''))
+        self.assertEqual([r['path'] for r in lib.get_candidates(self.app, 'music')], [str(item)])
+        self.assertEqual(self.scan()['counts']['matched'], 1)
+        self.assertEqual(self.published(item), ('music', 'reference', 'new'))
+        self.assertTrue(self.lib.request('clear_imports')['ok'])
+        self.assertEqual(self.published(item), ('unknown', 'unknown', ''))
+        self.assertTrue(cache.is_file())
+        self.assertEqual(self.retired.read_bytes(), saved)
+
+    def test_local_manual_choice_wins_and_conflicting_exchange_is_rejected(self):
+        item, _ = self.legacy_library()
+        exchange = self.manual_exchange(item)
+        self.lib = self.machine()
+        self.assertTrue(self.lib.request('classify', dict(path=str(item), kind='sfx'))['ok'])
+        response = self.lib.request('import', selected_path=exchange)
+        self.assertIn('新增 0 条导入记录，跳过冲突 1 条', response['state']['message'])
+        self.assertTrue(self.lib.request('clear_imports')['ok'])
+        self.assertEqual(self.scan()['counts']['matched'], 0)
+        self.assertEqual(self.published(item), ('sfx', 'manual', ''))
+        self.assertEqual([r['path'] for r in lib.get_candidates(self.app, 'sfx')], [str(item)])
+
+    def test_rescan_refreshes_prior_reference_without_losing_paths_or_new_import(self):
+        old, saved = self.legacy_library()
+        self.lib = self.machine()
+        self.assertEqual(self.published(old), ('unknown', 'unknown', ''))
+        fresh = self.root / 'new' / 'item.wav'
+        fresh.parent.mkdir()
+        fresh.write_bytes(b'new')
+        other = digest(b'new')
+        self.import_catalogue({other: dict(canonical_sha256=other, kind='music', category='active', duration_s=1)})
+        self.add(fresh.parent)
+        state = self.scan()
+        self.assertEqual(state['counts']['matched'], 1)
+        self.assertEqual({row['path'] for row in state['roots']}, {str(self.audio), str(fresh.parent)})
+        self.assertEqual(self.published(old), ('unknown', 'unknown', ''))
+        self.assertEqual(self.published(fresh), ('music', 'reference', 'active'))
+        self.assertEqual(self.retired.read_bytes(), saved)
+
     def test_historical_aliases_use_actual_local_hash(self):
         a, b = self.put("a.wav", b"prior"), self.put("b.wav", b"present")
         sha = digest(b"present")
-        self.reference.return_value = {
+        self.import_catalogue({
             digest(data):dict(canonical_sha256=sha, category="转场", kind="sfx", duration_s=1)
-            for data in (b"prior", b"present")}
+            for data in (b"prior", b"present")})
         state = self.add()
         self.assertEqual((state["counts"]["matched"],state["counts"]["duplicates"]), (1,1))
         self.decode.assert_not_called()
@@ -195,10 +374,11 @@ class IndexTests(unittest.TestCase):
         known = self.put("known.wav", b"clip|catalogue")
         different = self.put("unrelated.wav", b"other|catalogue")
         remote = self.put("long.wav", b"long|catalogue")
+        records = {}
         for item, duration in ((known, 1.5), (different, 1.5), (remote, 45)):
             sha = digest(item.read_bytes())
-            self.reference.return_value[sha] = dict(canonical_sha256=sha, category="转场",
-                                                     kind="sfx", duration_s=duration)
+            records[sha] = dict(canonical_sha256=sha, category="转场", kind="sfx", duration_s=duration)
+        self.import_catalogue(records)
         self.put("new.wav", b"clip|local")
         self.put("other.wav", b"another|same-duration")
         state = self.add(role="sfx")

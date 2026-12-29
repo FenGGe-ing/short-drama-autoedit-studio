@@ -98,6 +98,38 @@ def _configure(db, *, initialize=False):
     return db
 
 
+def _refresh_references(db, directory, *, readonly):
+    """Reconcile v1 checkpoints without opening media or the retired engine gzip.
+
+    A successful scan used to persist reference votes and canonical aliases even
+    with no imported records. Like the scanner, require matching active imports
+    for both endpoints. Never let a later import validate an orphan retroactively.
+    """
+    cache = directory / IMPORT_CACHE
+    sql = "SELECT a.sha FROM assets a WHERE a.ref_sha!=''"
+    if cache.is_file() and not cache.is_symlink() and cache.stat().st_nlink == 1:
+        sql += """ AND NOT EXISTS (
+            SELECT 1 FROM imported i JOIN imported c ON c.sha=a.ref_sha
+            WHERE i.sha=a.sha AND i.source='reference' AND c.source='reference'
+              AND i.kind=a.ref_kind AND c.kind=a.ref_kind)"""
+    expired = {row[0] for row in db.execute(sql)}
+    if not expired:
+        return
+    if readonly:
+        # Candidate lookup can precede the first writer. Project the corrected
+        # counts, review queue and candidates within this read-only snapshot.
+        db.execute('CREATE TEMP TABLE settings AS SELECT * FROM main.settings')
+        db.execute('CREATE TEMP TABLE published AS SELECT * FROM main.published LIMIT 0')
+        publish(db, expired=expired)
+    else:
+        # Persist only derived evidence and the resulting view, atomically. Keep
+        # local measurements, proofs, paths, explicit choices and imports intact.
+        with db:
+            db.executemany("UPDATE assets SET ref_sha='',ref_kind='',ref_category='' WHERE sha=?",
+                           ((sha,) for sha in expired))
+            publish(db)
+
+
 @contextmanager
 def reader(app_dir):
     db_path = index_path(app_dir)
@@ -107,6 +139,7 @@ def reader(app_dir):
     with closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         _configure(db)
         db.execute("BEGIN")
+        _refresh_references(db, db_path.parent, readonly=True)
         yield db
 
 
@@ -123,7 +156,9 @@ def writer(app_dir):
         except sqlite3.OperationalError as exc:
             raise ValueError("素材库正在由其他工作台维护或目录不可写，请稍后重试。") from exc
         with closing(sqlite3.connect(db_path, timeout=3)) as db:
-            yield _configure(db, initialize=True)
+            _configure(db, initialize=True)
+            _refresh_references(db, db_path.parent, readonly=False)
+            yield db
 
 
 def snapshot(db):
@@ -192,7 +227,7 @@ def _resolve_group(rows, canonical, manual, imported):
     return (next(iter(kinds)) if len(kinds) == 1 else "unknown"), priority[1]
 
 
-def publish(db):
+def publish(db, *, expired=()):
     """Rebuild counts, review queue and role candidates in the caller's one transaction."""
     manual = dict(db.execute("SELECT sha,kind FROM manual"))
     imported = {s: (k, src) for s, k, src in db.execute("SELECT sha,kind,source FROM imported")}
@@ -203,6 +238,14 @@ def publish(db):
          WHERE f.status='ok' AND r.online=1
          ORDER BY (r.role='auto'), length(r.path) DESC, f.path
     """))
+    # Strip the entire invalid binding before grouping: removing the vote alone
+    # would still let an obsolete alias merge independent files and leak labels.
+    for i, row in enumerate(rows):
+        if row['ref_sha'] or row['ref_kind']:
+            evidence = (row['ref_kind'], 'reference')
+            if (row['sha'] in expired or imported.get(row['sha']) != evidence
+                    or imported.get(row['ref_sha']) != evidence):
+                rows[i] = dict(row, ref_sha='', ref_kind='', ref_category='')
     ids = _canonical_ids(rows)
     groups, paths = defaultdict(list), set()
     for row in rows:

@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { bridge } from "@/lib/bridge";
 import type {
-  SubtitleAction, SubtitleEvent, SubtitleJob, SubtitleJobSummary, WorkspaceForm, WorkspaceOverview, WorkspaceScript,
+  SaveLock, SaveSnapshot, SubtitleAction, SubtitleEvent, SubtitleJob, SubtitleJobSummary, WorkspaceForm, WorkspaceOverview, WorkspaceScript,
 } from "@/lib/subtitleWorkspace";
 import { useWorkspaceScript } from "./workspaceScript";
 import { useAppStore } from "./appStore";
 import { useTimelineDetails } from "./timelineDetails";
 import { reconcileCatalog } from "@/lib/timelineCatalog";
+import { acknowledged, blockedEpisode, blockedTimeline, checkSaveLocks, initialGuard, lockError,
+  lockKey, matchesPending, withSnapshot } from "./subtitleSaveLocks";
 
 const BUSY = new Set(["pending", "queued", "running", "preparing", "committing"]);
-
 export function useSubtitleWorkspace(active: boolean) {
   const { activity, runtime } = useAppStore();
   const { readCatalog: trackRead, submit, setSubtitle } = activity;
@@ -52,8 +53,18 @@ export function useSubtitleWorkspace(active: boolean) {
   const requestSequence = useRef(0);
   const lastBusyUpdate = useRef(0);
   const workerBusy = useRef(false);
+  const [guard, setGuard] = useState(initialGuard);
+  const saveLocks = useRef(guard);
+  const applySnapshot = useCallback((snapshot: SaveSnapshot, current?: SubtitleJob) => {
+    const next = withSnapshot(saveLocks.current, snapshot, current);
+    saveLocks.current = next;
+    setGuard(next);
+    if (next.invalid) throw new Error(lockError);
+  }, []);
 
   const fetch = useCallback(async <T,>(action: SubtitleAction, payload?: object) => {
+    if (action === "acknowledge_save") throw new Error("请在原任务的人工核对入口确认。");
+    checkSaveLocks(saveLocks.current, action, payload);
     const request = ++requestSequence.current;
     const requestHost = () => bridge.subtitle_workspace?.(action, payload);
     const response = await (action === "overview" || action === "parse_script" ? trackRead(requestHost) : requestHost());
@@ -85,7 +96,8 @@ export function useSubtitleWorkspace(active: boolean) {
     }
   }, []);
 
-  const setCurrentJob = useCallback((next: SubtitleJob) => {
+  const setCurrentJob = useCallback((next: SubtitleJob, snapshot: SaveSnapshot = next) => {
+    applySnapshot(snapshot, next);
     // A start, retry, cancel or newer poll supersedes any read still in flight.
     pollSequence.current += 1;
     if (next.job_id !== selectedJob.current) {
@@ -98,7 +110,7 @@ export function useSubtitleWorkspace(active: boolean) {
     setHistoryError("");
     historyLoaded.current = true;
     setRecent((jobs) => [next, ...jobs.filter((item) => item.job_id !== next.job_id)].slice(0, 12));
-  }, []);
+  }, [applySnapshot]);
 
   const canRead = active && historyReady && !busy && !otherTask;
   const readCatalog = useCallback(async (refresh: boolean) => {
@@ -111,6 +123,7 @@ export function useSubtitleWorkspace(active: boolean) {
       const data = await fetch<WorkspaceOverview>("overview", { refresh });
       if (revision !== overviewRevision.current) return;
       const { ids, selected, changed, notice } = reconcileCatalog(data, projectId.current, selection.current);
+      applySnapshot(data);
       if (changed) setShowOutputs(false);
       setForm(current => changed
         ? { ...current, mapping: {}, track: "0", preset: "", tailPath: "", autoWrite: false }
@@ -125,7 +138,7 @@ export function useSubtitleWorkspace(active: boolean) {
     } finally {
       if (revision === overviewRevision.current) setRefreshing(false);
     }
-  }, [canRead, fetch]);
+  }, [canRead, fetch, applySnapshot]);
 
   useLayoutEffect(() => {
     setVerified(false);
@@ -136,18 +149,18 @@ export function useSubtitleWorkspace(active: boolean) {
 
   const updateJob = useCallback(async (id: string) => {
     const request = ++pollSequence.current;
-    const response = await fetch<{ job: SubtitleJob; events: SubtitleEvent[] }>(
+    const response = await fetch<SaveSnapshot & { job: SubtitleJob; events: SubtitleEvent[] }>(
       "poll", { job_id: id, after: sequence.current },
     );
     if (selectedJob.current !== id || request !== pollSequence.current) return;
     if (response?.job?.job_id !== id || !Array.isArray(response.job.episodes) || !Array.isArray(response.events)) {
       throw new Error("任务状态与所选任务不符，请重新读取。");
     }
+    setCurrentJob(response.job, response);
     const event = response.events.at(-1);
     if (event) sequence.current = event.seq;
     const latest = [...response.events].reverse().find((item) => item.message);
     if (latest?.message) setMessage(latest.message);
-    setCurrentJob(response.job);
   }, [fetch, setCurrentJob]);
 
   const openJob = useCallback((id: string) => run(async () => {
@@ -173,8 +186,10 @@ export function useSubtitleWorkspace(active: boolean) {
     const previous = selectedJob.current;
     const cursor = sequence.current;
     try {
-      const { jobs } = await fetch<{ jobs: SubtitleJobSummary[] }>("recent");
+      const snapshot = await fetch<SaveSnapshot & { jobs: SubtitleJobSummary[] }>("recent");
+      const { jobs } = snapshot;
       if (!Array.isArray(jobs)) throw new Error("未能确认最近的字幕尾帧任务。");
+      applySnapshot(snapshot);
       setRecent(jobs);
       const first = workerBusy.current ? jobs.find(item => BUSY.has(item.status)) : jobs[0];
       if (first) {
@@ -198,7 +213,7 @@ export function useSubtitleWorkspace(active: boolean) {
       setReadingHistory(false);
       setHistoryReady(true);
     }
-  }, [fetch, updateJob, setSubtitle]);
+  }, [fetch, updateJob, setSubtitle, applySnapshot]);
 
   useEffect(() => {
     if (active && !historyLoaded.current) void readHistory();
@@ -216,6 +231,58 @@ export function useSubtitleWorkspace(active: boolean) {
   }, [readHistory, readCatalog]);
 
   const catalogReady = canRead && verified;
+  const canConfirm = useRef(false);
+  useLayoutEffect(() => {
+    canConfirm.current = catalogReady && !activity.blocked && !pending && !refreshing && !readingHistory;
+    return () => { canConfirm.current = false; };
+  }, [catalogReady, activity.blocked, pending, refreshing, readingHistory]);
+
+  const acknowledgeSave = useCallback((lock: SaveLock, confirmed: boolean) => submit("subtitle", () => run(async () => {
+    const current = saveLocks.current;
+    const original = current.job;
+    if (!confirmed || !canConfirm.current || current.invalid || !current.live.includes(lock) ||
+        projectId.current !== lock.project_id || selectedJob.current !== lock.job_id || !original ||
+        original.episodes.filter(item => matchesPending(lock, original, item)).length !== 1) {
+      throw new Error("请刷新并在原工程打开待确认任务，重新核对后再操作。");
+    }
+    const revision = overviewRevision.current;
+    const { project_id, source_timeline_id, timeline_id, job_id, stage } = lock;
+    const key = lockKey(lock);
+    const episode = current.originals.get(key);
+    const hasReceipt = (next?: SubtitleJob) => next?.job_id === job_id && Array.isArray(next.episodes) &&
+      next.episodes.some(item => {
+        const ack = acknowledged(next, item);
+        return item.ep_key === episode && ack && lockKey(ack) === key;
+      }) && Array.isArray(next.save_unconfirmed_locks) && !next.save_unconfirmed_locks.some(row => lockKey(row) === key);
+    try {
+      // Never replay an acknowledgement. On an ambiguous reply, read the original
+      // job; neither a missing row nor a generic cancellation is evidence.
+      const reply = await bridge.subtitle_workspace?.("acknowledge_save", {
+        project_id, source_timeline_id, timeline_id, job_id, stage, confirmed: true,
+      });
+      if (!reply?.ok) throw new Error(reply?.error || "未收到核对回执。");
+      const next = reply.data as SubtitleJob;
+      if (revision !== overviewRevision.current || current !== saveLocks.current || !hasReceipt(next)) {
+        throw new Error("核对回执与原任务不符。");
+      }
+      setCurrentJob(next);
+      setMessage("已人工核对，该集已终止，不会再次写入。");
+    } catch (issue) {
+      if (selectedJob.current === job_id) {
+        try {
+          await updateJob(job_id);
+          if (!saveLocks.current.invalid && hasReceipt(saveLocks.current.job)) {
+            setMessage("回读确认已人工核对，该集已终止，不会再次写入。");
+            return;
+          }
+        } catch { setPollError("未能重新读取原任务，请重新打开核对。"); }
+      }
+      throw new Error(`${issue instanceof Error ? issue.message : String(issue)} 保护仍保留，未自动重发。`);
+    } finally {
+      setCatalogTick(tick => tick + 1);
+    }
+  })), [run, submit, setCurrentJob, updateJob]);
+
   const includesSubtitles = form.mode !== "endframe";
   const details = useTimelineDetails(catalog, timelines,
     catalogReady && includesSubtitles && !pending && timelines.length <= 250, trackRead);
@@ -301,7 +368,10 @@ export function useSubtitleWorkspace(active: boolean) {
 
   return {
     ...details, catalogReady, catalogNotice, refreshing, trackBlocked, manualUnavailable, showOutputs, setShowOutputs,
-    writesBlocked: activity.blocked, job, recent, busy, pending: pending || refreshing || readingHistory || checkSubmission,
+    saveLocks: guard.locks, liveSaveLocks: guard.live, acknowledgeSave,
+    blockedEpisodes: new Set(job?.episodes.filter(item => blockedEpisode(guard, job, item)).map(item => item.ep_key)),
+    autoWriteBlocked: form.autoWrite && (guard.invalid || timelines.some(id => blockedTimeline(guard, catalog?.project_id, id))),
+    writesBlocked: activity.blocked || guard.invalid, job, recent, busy, pending: pending || refreshing || readingHistory || checkSubmission,
     error: [catalogError, error, pollError].filter(Boolean).join(" "),
     message, stopping, recovering, historyError, retryHistory: readHistory, timelines, setTimelines,
     form: { ...form, scriptPath: scriptBinding.path, script: scriptBinding.parsed }, scriptBinding,

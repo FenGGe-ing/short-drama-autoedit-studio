@@ -1,4 +1,4 @@
-"""Build cumulative updates against the pinned public portable file inventory."""
+"""Compare current sources with v0.4.0 overlaid by the sealed rc.14 delta."""
 import ast
 import hashlib
 import json
@@ -10,43 +10,83 @@ import subprocess
 import tempfile
 
 if __package__:
-    from . import build_release as release, build_ui_update as ui, wuc_build
+    from . import build_release as release, build_ui_update as ui, delta_update, resource_groups, wuc_build
+    from .verify_ui_assets import verify_ui_assets
 else:
+    import resource_groups
+    from verify_ui_assets import verify_ui_assets
     import build_release as release
     import build_ui_update as ui
+    import delta_update
     import wuc_build
 
 
-INDEX = Path(__file__).with_name('baselines') / f'v{release.BASE_VERSION}.json'
-INDEX_SHA256 = '6ef0ea4c4ae9db729097819bd34d8b84a5a8ca3a0ef85401e9b56c493451f1ca'
+INDEX = Path(__file__).with_name('baselines') / 'v0.4.0.json'
+INDEX_SHA256 = '0be105aac8a9bba83d69ab606e6b96a8a14c4776e5083ca5db930ab30513ff32'
+PATCH_SHA256 = '14785dd0f25eceb4ae8f81334dae8a07e9738103d5d73a22241bf47992810d1a'
 BASE_TAG = 'v' + release.BASE_VERSION
 BASE_NUMBER, _, BASE_RC = release.BASE_VERSION.partition('-rc.')
 ORIGINAL_LAUNCHER = '自动剪辑_v0.3.0.exe'
 FULL_MANIFEST = Path('完整文件校验.json')
 EFFECTS = Path('sounds/精选音效')
 WEBVIEW2_MODULE = Path('engine/webview2_runtime.py')
-COMPONENTS = {'autoedit', 'runtime', 'LICENSES', 'subtitle_kit', 'sounds'}
+SUBTITLES = Path('subtitle_kit/app')
+VC_RECEIPT = Path('LICENSES/vc-runtime-sha256.json')
+VC_DIRS = ('runtime/python', 'autoedit/asr/python', 'autoedit/qwen4/runtime')
+CACHE = Path('engine/library_reference_v1.json.gz')
+
+
+def _sealed(path, digest):
+    if not path.is_file():
+        raise ValueError(f'缺少 {BASE_TAG} 累计增量基准清单：{path}')
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(f'{BASE_TAG} 累计增量基准清单指纹不符：{path.name}')
+    record = json.loads(raw)
+    files = record['files']
+    if (record['launcher'] != ORIGINAL_LAUNCHER or record['file_count'] != len(files)
+            or record['total_bytes'] != sum(row['bytes'] for row in files.values())):
+        raise ValueError('基准入口或清单数量、大小不符。')
+    return record, len(raw)
+
+
+def _inventory(product, version, launcher, files):
+    return dict(product=product, version=version, launcher=launcher, files=files,
+                file_count=len(files), total_bytes=sum(m['bytes'] for m in files.values()))
 
 
 def baseline(base=None):
-    # Read the independently sealed record, never a live installation's file tree.
-    raw = INDEX.read_bytes().replace(b'\r\n', b'\n')
-    if hashlib.sha256(raw).hexdigest() != INDEX_SHA256:
-        raise ValueError(f'{BASE_TAG} 归档清单校验不符，请恢复公测完整包原始清单。')
-    if base is not None and release.sha256(Path(base)/FULL_MANIFEST) != INDEX_SHA256:
-        raise ValueError(f'指定目录的清单与原始 {BASE_TAG} 公测完整包不符。')
-    saved = json.loads(raw)
-    files = saved['files']
-    if (saved['version'] != BASE_TAG or saved['launcher'] != ORIGINAL_LAUNCHER
-            or ORIGINAL_LAUNCHER not in files or WEBVIEW2_MODULE.as_posix() not in files
-            or release.LAUNCHER in files or len(files) != saved['file_count']
-            or sum(m['bytes'] for m in files.values()) != saved['total_bytes']):
-        raise ValueError('完整包版本或启动入口与基准不符。')
-    # The distributed rc.14 folder and ZIP renamed the exact same launcher after
-    # sealing. Preserve the original on-disk digest and compare by the shipped name.
-    saved['launcher'] = release.LAUNCHER
-    files[release.LAUNCHER] = files.pop(ORIGINAL_LAUNCHER)
-    return saved
+    """Only the two sealed records define inherited bytes; never scan an installation."""
+    archive, archive_bytes = _sealed(INDEX, INDEX_SHA256)
+    root = Path(base) if base is not None else release.BASELINE
+    patch, _ = _sealed(delta_update.safe_path(root, release.DELTA_MANIFEST), PATCH_SHA256)
+    if (archive['version'] != 'v0.4.0' or patch['base_version'] != archive['version']
+            or patch['base_manifest_sha256'] != INDEX_SHA256 or patch['version'] != BASE_TAG
+            or patch['product'] != archive['product']):
+        raise ValueError('累计增量基准版本链不符。')
+    # The archive cannot contain its own fingerprint. rc.14 leaves the exact
+    # v0.4.0 manifest on disk, outside the inventory of application members.
+    if any(FULL_MANIFEST.name in rows for rows in (archive['files'], patch['files'], patch['retired_files'])):
+        raise ValueError('指定基准不应列入、替换或停用完整清单自身。')
+    files = archive['files'].copy()
+    for name, expected in patch['retired_files'].items():
+        if name in patch['files'] or files.pop(name, None) != expected:
+            raise ValueError(f'基准停用项冲突：{name}')
+    files.update(patch['files'])
+    if ORIGINAL_LAUNCHER not in files or release.LAUNCHER in files or release.MANIFEST.name not in files:
+        raise ValueError('累计增量基准入口或主要清单不符。')
+    return dict(_inventory(archive['product'], BASE_TAG, ORIGINAL_LAUNCHER, files),
+                archive_sha256=INDEX_SHA256, archive_bytes=archive_bytes, patch_sha256=PATCH_SHA256,
+                retired_files=patch['retired_files'])
+
+
+def previous_files(reference, changed):
+    """Authorize overwrites from the sealed disk state, never from the user's copy."""
+    original = reference['files']
+    previous = {name: original[name] for name in changed if name in original}
+    if FULL_MANIFEST.name in changed:
+        previous[FULL_MANIFEST.name] = dict(bytes=reference['archive_bytes'], sha256=reference['archive_sha256'])
+    return previous
 
 
 def validate_target(version):
@@ -56,64 +96,115 @@ def validate_target(version):
     target = tuple(map(int, number.split('.')))
     base = tuple(map(int, BASE_NUMBER.split('.')))
     if target < base or target == base and (not rc or int(rc) <= int(BASE_RC or 0)):
-        raise ValueError(f'基准为 {BASE_TAG} 公测完整包。同号更新须使用更大的 RC 序号，也可使用更高版本号。')
+        raise ValueError(f'基准为 v0.4.0 叠加 {BASE_TAG} 累计增量。同号更新须使用更大的 RC 序号，也可使用更高版本号。')
+
+
+def _insert(files, name, source):
+    delta_update.writable_name(name.as_posix())
+    if name in files and release.info(files[name]) != release.info(source):
+        raise ValueError(f'同名组件存在不同内容：{name}')
+    files.setdefault(name, source)
 
 
 def inputs(launcher, components=None):
-    # Application files come from today's integrated sources. The persistent
-    # overlay contains cumulative runtime changes since the public baseline.
+    """Select production sources and only approved overlay namespaces."""
     files = release.application_files(release.SOURCE, runtime=())
     files.pop(Path('启动自动剪辑.cmd'), None)
+    files.pop(CACHE, None)
+    for name, source in files.items():
+        delta_update.writable_name(name.as_posix())
+        delta_update.safe_path(release.SOURCE, source.relative_to(release.SOURCE).as_posix())
+    if launcher.name != release.LAUNCHER:
+        raise ValueError('必须生成新入口自动剪辑.exe。')
     files[Path(launcher.name)] = launcher
+    for name, source in release.files_at(release.SOURCE/SUBTITLES, SUBTITLES):
+        if not ui.should_skip_package_file(name):
+            _insert(files, name, delta_update.safe_path(release.SOURCE, name.as_posix()))
     root = Path(components) if components is not None else release.SOURCE/'便携组件更新'
     if components is not None or root.exists():
-        root = root.resolve(strict=True)
-        if not root.is_dir():
-            raise ValueError('便携组件更新需要一个目录。')
+        if not root.is_dir() or root.is_symlink() or root.is_junction():
+            raise ValueError('便携组件更新需要一个独立目录。')
         for name, source in release.files_at(root, Path()):
-            if name.parts[0] not in COMPONENTS or not source.resolve().is_relative_to(root):
-                raise ValueError(f'便携依赖目录含非运行组件或目录外文件：{name}')
-            files[name] = source
+            delta_update.safe_path(root, name.as_posix())
+            # Never let an old overlay introduce or replace subtitle source files.
+            if name.is_relative_to(SUBTITLES) and name not in files:
+                raise ValueError(f'字幕文件必须来自仓内合并源：{name}')
+            if name.is_relative_to(EFFECTS):
+                # prepare_resources hashes the explicit flat donor and maps to sealed names.
+                continue
+            if not (name.is_relative_to(SUBTITLES) or name == VC_RECEIPT
+                    or name == Path('LICENSES/WebView2-provenance.json')
+                    or name.parent == Path('runtime/webview2') and name.suffix == '.exe'
+                    or name.parent.as_posix() in VC_DIRS and name.suffix == '.dll'):
+                raise ValueError(f'未经许可的便携组件：{name}')
+            _insert(files, name, source)
     return files
 
 
+def _dependencies(files, original, public):
+    """Authenticate the approved VC set at every application-local runtime path."""
+    receipt = release.SOURCE/'docs/components'/VC_RECEIPT
+    if release.sha256(receipt) != public.VCPIN:
+        raise ValueError('VC 运行库来源清单指纹不符。')
+    _insert(files, VC_RECEIPT, receipt)
+    vc = json.loads(receipt.read_bytes())
+    for name, digest in vc.items():
+        source = files.get(Path('runtime/python')/name)
+        for folder in VC_DIRS:
+            path = Path(folder)/name
+            dll = files.get(path, source)
+            if dll is None:
+                if original.get(path.as_posix(), {}).get('sha256') == digest:
+                    continue
+                raise ValueError(f'缺少 VC 运行库：{path}')
+            if release.sha256(dll) != digest:
+                raise ValueError(f'VC 运行库指纹不符：{path}')
+            _insert(files, path, dll)
+    for path in files:
+        if path.parent.as_posix() in VC_DIRS and path.name not in vc:
+            raise ValueError(f'未授权的 VC 运行库：{path}')
+    provenance = Path('LICENSES/WebView2-provenance.json')
+    if provenance in files:
+        trusted = release.SOURCE/'docs/components'/provenance
+        if release.info(files[provenance]) != release.info(trusted):
+            raise ValueError('WebView2 来源记录未经核准。')
+
+
 def public_inputs(launcher, reference, version, notes, components=None):
-    """Reuse the full build's sanitization without a runtime, media or library donor."""
     if __package__:
         from . import build_public as public
     else:
         import build_public as public
     files = inputs(launcher, components)
-    files.pop(public.REFERENCE, None)
-    approved = json.loads(files[Path('engine/sfx_favorites_v1.json')].read_bytes())['favorites']
-    bundled = [m for n, m in reference['files'].items() if n.startswith(EFFECTS.as_posix()+'/')]
-    def identities(rows):
-        return sorted((m['sha256'], m['bytes']) for m in rows)
-    if not bundled or identities(approved) != identities(bundled):
-        raise ValueError('精选清单与公测基准中的音效文件不匹配。')
-    public.public_application(files, 'v'+version, len(bundled), notes=notes)
+    original = reference['files']
+    _dependencies(files, original, public)
+    # The shared validator authenticates all 45 recordings and canonicalizes
+    # approved source names in plan(), independently of the source filenames.
+    approved = public.collection()['favorites']
+    if len(approved) != 45:
+        raise ValueError('精选清单应恰好包含 45 条获准录音。')
+    public.public_documents(files, 'v'+version, len(approved), notes=notes)
     return files
 
 
-def compare(original, files):
-    """Compare paths and bytes, not timestamps, names of past releases or source mtime."""
+def compare(original, files, *, inherited=()):
+    """Compare by installed path and bytes. Omitted runtime files stay inherited."""
     changes = {}
-    current = set()
+    current = set(inherited)
+    by_case = {name.casefold(): name for name in original}
     for path, content in sorted(files.items()):
-        if path.anchor or '..' in path.parts or ':' in str(path):
-            raise ValueError(f'更新文件路径越界：{path}')
-        if (path.is_relative_to('数据') or path == Path('engine/library_reference_v1.json.gz')
-                or path in (release.MANIFEST, FULL_MANIFEST, Path(ORIGINAL_LAUNCHER))):
-            raise ValueError(f'增量禁止包含本机数据、内置分类缓存或旧入口和清单：{path}')
         name = path.as_posix()
+        delta_update.writable_name(name)
+        if by_case.setdefault(name.casefold(), name) != name or path in (release.MANIFEST, FULL_MANIFEST):
+            raise ValueError(f'路径别名或保留清单冲突：{name}')
         current.add(name)
         metadata = release.info(content)
         if metadata != original.get(name):
-            if path.is_relative_to(EFFECTS):
-                raise ValueError(f'禁止覆盖公测包精选音效：{name}')
+            if path.is_relative_to(EFFECTS) and name in original:
+                raise ValueError(f'禁止覆盖已有精选音效：{name}')
             changes[name] = metadata
     retired = {n: original[n] for n in sorted(original.keys()-current)
-               if n.startswith(('engine/', 'ui_dist/'))}
+               if n == ORIGINAL_LAUNCHER or n.startswith(('engine/', 'ui_dist/', 'subtitle_kit/app/'))}
     return changes, retired
 
 
@@ -156,38 +247,108 @@ def webview2_note(files, changed, original):
 
 
 def updated_inventories(reference, version, changed, retired):
-    """Update the installed offline verifier from sealed metadata, never from a user's copy."""
-    original = reference['files']
-    raw = INDEX.with_suffix('.main.json').read_bytes().replace(b'\r\n', b'\n')
-    if release.info(raw) != original[release.MANIFEST.name]:
-        raise ValueError('公测基准主要文件清单校验不符。')
-    primary = json.loads(raw)
-    primary[release.LAUNCHER] = primary.pop(ORIGINAL_LAUNCHER)
-    if any(original.get(name) != row for name, row in primary.items()):
-        raise ValueError('公测基准两份清单的文件指纹不一致。')
-    installed = {name: row for name, row in original.items() if name not in retired}
+    """Rebuild the primary index from target bytes; the legacy primary predates rc.14."""
+    installed = {name: row for name, row in reference['files'].items() if name not in retired}
     installed.update(changed)
-    keys = (primary.keys() | changed.keys()) - retired.keys()
-    main = release.json_bytes({name: installed[name] for name in sorted(keys)})
+    installed.pop(release.MANIFEST.name, None)
+    scopes = ('engine/', 'ui_dist/', 'subtitle_kit/app/', 'sounds/精选音效/',
+              'autoedit/qwen4/', 'autoedit/asr/models/', 'autoedit/models/', 'runtime/webview2/',
+              'runtime/python/Lib/site-packages/webview/', 'runtime/python/Lib/site-packages/clr_loader/')
+    keys = set(changed) | set(release.APPLICATION_ESSENTIAL) | set(release.VOICE_ESSENTIAL)
+    keys.update(('runtime/ffprobe.exe', 'runtime/python/python.exe', 'autoedit/model-sources.json'))
+    main = release.json_bytes({name: row for name, row in sorted(installed.items())
+                               if name in keys or name.startswith(scopes)})
     installed[release.MANIFEST.name] = release.info(main)
-    snapshot = dict(reference, version='v'+version, files=installed, file_count=len(installed),
-                    total_bytes=sum(row['bytes'] for row in installed.values()))
+    snapshot = _inventory(reference['product'], 'v'+version, release.LAUNCHER, installed)
     return {release.MANIFEST: main, FULL_MANIFEST: release.json_bytes(snapshot)}
 
 
-def stage(directory, version, reference, files):
+def _check_target(files, original):
+    """All three source trees are complete selections, not partial overlays."""
+    essentials = ('edit_job.py', 'edit_ui.py', 'ui_dist/index.html', 'ui_dist/app_icon.ico',
+                  'engine/run_job.py', 'engine/score_workspace_worker.py', 'engine/subtitle_workspace_worker.py',
+                  'subtitle_kit/app/resolve_kit/service.py', 'subtitle_kit/app/presets/subtitle_draft_template.drt',
+                  'runtime/portable_check.py', '校验公测包.cmd', '公测先读.txt', '使用说明.md', 'runtime/AutoEditWinComp.dll')
+    for name in essentials:
+        if Path(name) not in files:
+            raise ValueError(f'目标缺少程序文件：{name}')
+    if __package__:
+        from . import build_public as public
+    else:
+        import build_public as public
+    _dependencies(files, original, public)
+    verify_ui_assets()  # Validate the fresh build receipt before computing any retirement.
+
+
+def _installer_pins(original, installed, retired, group):
+    """Seal just the authenticated template group and policies, not both releases."""
+    pins = resource_groups.installer_fingerprints()
+    pins['templates'] = pins['templates'][group]
+    # Verify even unchanged chunks at install time: an incomplete legacy working
+    # copy must not silently lose an imported module or use a stale VC runtime.
+    vc = json.loads((release.SOURCE/'docs/components'/VC_RECEIPT).read_bytes())
+    targets = {folder+'/'+dll for folder in VC_DIRS for dll in vc}
+    pins['inherited'] = {name: row for name, row in installed.items()
+                         if original.get(name) == row and
+                         (name.startswith(('ui_dist/', 'subtitle_kit/app/')) or name in targets)}
+    for name, expected in (pins['templates'] | pins['policy'] | pins['effects']).items():
+        if installed.get(name) != expected:
+            raise ValueError(f'安装器指纹与合成清单不符：{name}')
+    for name, expected in pins['upgrade_from'].items():
+        if original.get(name) not in (expected, pins['policy'][name]):
+            raise ValueError(f'安装器升级来源不符：{name}')
+    for name, expected in pins['retire_only'].items():
+        if retired.get(name) != expected:
+            raise ValueError(f'安装器停用来源不符：{name}')
+    return pins
+
+
+def _verify_merged(original, changed, retired, installed, *, ui_root=None):
+    merged = {n: row for n, row in original.items() if n not in retired}
+    merged.update(changed)
+    merged.pop(FULL_MANIFEST.name, None)
+    if merged != installed:
+        raise ValueError('完整文件清单与实际基准及增量合成结果不符。')
+    group = resource_groups.verify_delta_resources(original, changed, retired, installed=installed)
+    verified = verify_ui_assets(root=ui_root or release.SOURCE, inventory=installed)
+    if {n for n in installed if n.startswith('ui_dist/')} != verified['files'].keys():
+        raise ValueError('合成清单仍含旧界面文件。')
+    return group
+
+
+def plan(version, reference, files, *, effects_dir=None):
+    """Compute the entire receipt and both verifiers in memory before opening any output."""
     validate_target(version)
-    if reference['version'] != BASE_TAG or reference['launcher'] != release.LAUNCHER:
-        raise ValueError(f'累计更新只能使用原始 {BASE_TAG} 公测完整包作为基准。')
-    changed, retired = compare(reference['files'], files)
-    for required in (reference['launcher'], 'edit_ui.py', 'ui_dist/index.html'):
-        if required not in changed:
-            raise ValueError(f'目标版本缺少已更新的程序入口：{required}')
-    webview2 = webview2_note(files, changed, reference['files'])
-    if release.MANIFEST.name in reference['files']:
-        inventories = updated_inventories(reference, version, changed, retired)
-        files = {**files, **inventories}
-        changed.update({name.as_posix(): release.info(data) for name, data in inventories.items()})
+    if (reference['version'] != BASE_TAG or reference['launcher'] != ORIGINAL_LAUNCHER
+            or reference.get('archive_sha256') != INDEX_SHA256 or reference.get('patch_sha256') != PATCH_SHA256):
+        raise ValueError(f'累计更新只能使用 v0.4.0 叠加 {BASE_TAG} 累计增量。')
+    original = reference['files']
+    files = files.copy()
+    _check_target(files, original)
+    files, inherited = resource_groups.prepare_resources(original, files, effects_dir=effects_dir)
+    changed, retired = compare(original, files, inherited=inherited)
+    for name in (release.LAUNCHER, 'edit_ui.py', 'ui_dist/index.html'):
+        if name not in changed:
+            raise ValueError(f'目标版本缺少已更新的程序入口：{name}')
+    webview2 = webview2_note(files, changed, original)
+    inventories = updated_inventories(reference, version, changed, retired)
+    files.update(inventories)
+    changed.update({name.as_posix(): release.info(data) for name, data in inventories.items()})
+    installed = json.loads(inventories[FULL_MANIFEST])['files']
+    group = _verify_merged(original, changed, retired, installed)
+    previous = previous_files(reference, changed)
+    receipt = dict(_inventory(reference['product'], 'v'+version, release.LAUNCHER, changed),
+                   resource_pins=_installer_pins(original, installed, retired, group),
+                   base_version=BASE_TAG, base_manifest_sha256=PATCH_SHA256,
+                   base_archive_sha256=INDEX_SHA256, base_retired_files=reference['retired_files'],
+                   retired_files=retired, legacy_launcher=original[ORIGINAL_LAUNCHER], previous_files=previous)
+    return receipt, files, webview2
+
+
+def stage(directory, version, reference, files, *, effects_dir=None):
+    receipt, files, webview2 = plan(version, reference, files, effects_dir=effects_dir)
+    changed = receipt['files']
+    directory.mkdir(exist_ok=False)
     content = directory/'更新文件'
     for name, metadata in changed.items():
         dest = content/name
@@ -199,23 +360,27 @@ def stage(directory, version, reference, files):
             shutil.copyfile(source, dest)
         if release.info(dest) != metadata:
             raise ValueError(f'复制后的文件校验不符：{name}')
-    receipt = dict(product=reference['product'], version='v'+version, base_version=reference['version'],
-                   base_manifest_sha256=INDEX_SHA256, launcher=reference['launcher'],
-                   file_count=len(changed), total_bytes=sum(m['bytes'] for m in changed.values()),
-                   files=changed, retired_files=retired)
     manifest = directory/release.DELTA_MANIFEST
     manifest.write_bytes(release.json_bytes(receipt))
-    if (json.loads(manifest.read_bytes()) != receipt or
-            set(changed) != {p.relative_to(content).as_posix() for p in content.rglob('*') if p.is_file()}):
+    installer = Path(delta_update.__file__).read_bytes()
+    (directory/'应用更新.py').write_bytes(installer.replace(b'__RECEIPT_SHA256__', release.sha256(manifest).encode()))
+    staged = {p.relative_to(content).as_posix(): release.info(p) for p in content.rglob('*') if p.is_file()}
+    if json.loads(manifest.read_bytes()) != receipt or staged != changed:
         raise ValueError('累计增量包清单与实际内容不符。')
+    installed = json.loads((content/FULL_MANIFEST).read_bytes())['files']
+    _verify_merged(reference['files'], staged, receipt['retired_files'], installed)
     (directory/release.INSTRUCTIONS).write_text(
         f'自动剪辑工作台 v{version} 累计更新\n\n'
-        f'请使用原始 {reference["version"]} 公测完整免安装包的工作副本。旧版加同号增量的副本缺少公测资源。\n'
-        '等当前任务结束，关闭工作台，备份工作副本。请保留「数据」和「sounds」目录，不要删除或整体替换文件夹。\n'
-        '把「更新文件」内的全部内容合并到工作副本根目录，覆盖同名文件。无需安装中间版本。\n'
+        f'仅用于 v0.4.0 已合并 {BASE_TAG} 累计增量的工作副本，不是同号公测免安装版。不要改动基础包。\n'
+        '等任务结束并关闭工作台，先备份工作副本。把增量文件夹放在工作副本外，勿直接覆盖或删除旧文件。\n'
+        '在工作副本根目录打开 PowerShell，使用随包 Python（不需要 Git），将下方路径改为实际路径：\n'
+        '.\\runtime\\python\\python.exe -I -B "增量包路径\\应用更新.py"\n'
+        '以上只做预检；核对无冲突后，在同一命令末尾加空格和 --apply 执行更新。\n'
+        '遇到不同内容会停止，请勿强制覆盖。更新中断可重试同一包，必要时从自己的备份恢复。\n'
+        '保留「数据」、个人设置和已有素材；精选音效只补缺失项。\n'
         f'{webview2}'
-        f'双击「{reference["launcher"]}」，确认工作台顶栏显示 v{version}。\n'
-        f'如果原来的快捷方式指向「{ORIGINAL_LAUNCHER}」，请将它改为指向「{reference["launcher"]}」。\n'
+        f'双击「{release.LAUNCHER}」，确认工作台顶栏显示 v{version}。\n'
+        f'「{ORIGINAL_LAUNCHER}」已停用但保留在磁盘上，原快捷方式请改为指向「{release.LAUNCHER}」。\n'
         '可运行「校验公测包.cmd」核对更新后的文件。常规校验跳过可编辑的个人数据。\n'
         '增量清单记录本次文件的字节数和 SHA-256。retired_files 列出已停用的旧程序文件，'
         '本包不会自动删除文件。请保留原任务和个人数据。\n', encoding='utf-8-sig')
@@ -226,8 +391,7 @@ def verify_score_startup(base, candidate, receipt, probe):
     """Start the packaged worker without the test runner's extra search paths."""
     python = base/'autoedit/asr/python/python.exe'
     if not python.is_file():
-        # Inventory-only builds do not require the large portable runtime.
-        return
+        raise FileNotFoundError(f'显式指定的独立环境缺少语音解释器：{python}')
     content = candidate/'更新文件'
     for tree in (base, content):
         for source in (tree/'engine').rglob('*.py'):
@@ -258,29 +422,52 @@ def release_notes(guide, version):
     return '\n\n'.join(current)
 
 
-def publish(version, *, base=None, components=None):
+def _check_sources(files):
+    """A developer build may use Git; the installed updater never requires it."""
+    tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', 'engine', 'subtitle_kit/app'],
+                                      cwd=release.SOURCE).decode('utf-8').split('\0')
+    expected = {Path(name) for name in tracked if name and
+                (release.production_engine_path(name) or Path(name).is_relative_to(SUBTITLES))
+                and not ui.should_skip_package_file(Path(name)) and Path(name) != CACHE}
+    actual = {path for path, source in files.items() if path.parts[0] in ('engine', 'subtitle_kit')
+              and isinstance(source, Path) and source.is_relative_to(release.SOURCE/path.parts[0])}
+    if expected != actual:
+        raise ValueError(f'源码缺失或存在未追踪的发布文件：{sorted(map(str, expected ^ actual))[:5]}')
+
+
+def publish(version, *, base=None, components=None, output_root=None, probe_runtime=None):
     validate_target(version)
     reference = baseline(base)
     if ui.VERSION != 'v'+version:
         raise ValueError(f'请先统一桌面宿主、启动器与前端版本，当前前端为 {ui.VERSION}。')
     guide = (release.SOURCE/'使用说明.md').read_text(encoding='utf-8-sig')
     notes = release_notes(guide, version)
-    output = release.RELEASES/f'自动剪辑工作台_v{version}_累计增量包'
-    if output.exists():
+    destination = Path(output_root or release.RELEASES).resolve()
+    output = destination/f'自动剪辑工作台_v{version}_累计增量包'
+    for protected in (release.SOURCE, Path(base or release.BASELINE),
+                      Path(components or release.SOURCE/'便携组件更新')):
+        if output.is_relative_to(protected.resolve()) or protected.resolve().is_relative_to(output):
+            raise ValueError('输出目录不能与源码、基准或依赖目录重叠。')
+    if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     ui.verify_source_hygiene()
     ui.build_frontend()
     ui.verify_ui_version(ui.UI_DIST_DIR)
     ui.verify_glass_source(ui.UI_DIST_DIR)
-    release.RELEASES.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=release.RELEASES, prefix='.累计构建_') as temp:
-        launcher = Path(temp)/reference['launcher']
+    destination.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=destination, prefix='.累计构建_') as temp:
+        launcher = Path(temp)/release.LAUNCHER
         ui.compile_launcher(launcher, ui.ICON_PATH.resolve())
         target = Path(temp)/'candidate'
         files = public_inputs(launcher, reference, version, notes, components)
+        _check_sources(files)
         wuc_build.add_bridge(files)
-        receipt = stage(target, version, reference, files)
-        verify_score_startup(Path(base or release.BASELINE).resolve(), target, receipt, Path(temp)/'probe')
+        effects = delta_update.safe_path(Path(components or release.SOURCE/'便携组件更新'), EFFECTS.as_posix())
+        receipt = stage(target, version, reference, files, effects_dir=effects if effects.exists() else None)
+        if probe_runtime is not None:
+            verify_score_startup(Path(probe_runtime).resolve(strict=True), target, receipt, Path(temp)/'probe')
+        else:
+            print('未指定独立运行环境，未实测配乐进程启动。', flush=True)
         target.rename(output)
     print(f'{output} · 相对 {reference["version"]} 共 {receipt["file_count"]} 个文件', flush=True)
     return output

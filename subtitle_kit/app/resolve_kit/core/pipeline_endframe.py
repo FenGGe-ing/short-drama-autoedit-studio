@@ -16,7 +16,7 @@ from typing import Any
 
 from ..config import DATA_DIR, EndFrameDefaults, make_session_temp_dir, resolve_workdir
 from ..engines import asr_verify_tool, patch_drt_endframe
-from .resolve_bridge import ResolveBridge, ResolveConnectionError, activate_timeline
+from .resolve_bridge import ResolveBridge, ResolveConnectionError, SaveUnconfirmed, _Selection, activate_timeline
 from .script_parser import workspace_episode
 from .timeline_capture import capture_timeline_frame, image_digest, png_size
 
@@ -795,17 +795,17 @@ def _bind_freeze_media(bridge: ResolveBridge, plan: dict):
     # A published timeline keeps its own link to the exact preview image.
     # Adjusting or clearing the preview can then never take a published still offline.
     path = preview.parent / "定格素材" / preview.name
-    with bridge.project_scope(plan["project_id"]) as (_, _, pool):
-        prior = pool.GetCurrentFolder()
+    with bridge.project_scope(plan["project_id"]) as (_, project, pool):
+        prior = _Selection.capture(plan["project_id"], project, pool)
         root = pool.GetRootFolder()
         episode = workspace_episode(plan["timeline_name"])
         created = []
-        folder = bridge.ensure_bin(episode, created_bins=created) if episode else root
         owns_media = False
         owns_file = False
         attempted_import = False
         still = None
         try:
+            folder = bridge.ensure_bin(episode, created_bins=created, expected_project_id=prior.project_id) if episode else root
             path.parent.mkdir(exist_ok=True)
             if not path.exists():
                 owns_file = True
@@ -831,28 +831,40 @@ def _bind_freeze_media(bridge: ResolveBridge, plan: dict):
             _require(bool(actual and Path(actual).resolve() == path), "导入的媒体不是预览时使用的定格图像。")
             _require(bool(still.GetUniqueId() and bridge._bin_has_clip(folder, still.GetUniqueId())),
                      "未能在对应分集媒体夹确认定格图像。")
+            # Finish binding before the write transaction. A late folder reset
+            # must never turn an already saved output into a failed publication.
+            issues = bridge._restore_selection(project, pool, prior)
+            _require(not issues, "。".join(issues))
             yield {**plan, "freeze_media": {
                 "media_pool_id": still.GetUniqueId(), "media_name": still.GetName(), "file_path": str(path),
                 "freeze_src_frame": 0, "hold_time_sec": None,
             }}
-        except Exception as exc:
-            removed = False
-            if owns_media and still is not None and str(still.GetClipProperty("Usage") or "0") == "0":
-                removed = bool(pool.DeleteClips([still]))
-                if not removed:
-                    raise ResolveConnectionError(f"{exc} 取帧素材未能从媒体池清理。") from exc
-            if owns_file and (removed or not attempted_import and still is None):
-                path.unlink(missing_ok=True)
-                if not any(path.parent.iterdir()):
-                    path.parent.rmdir()
-            if prior:
-                pool.SetCurrentFolder(prior)
-            if created and folder.GetClipList() == [] and folder.GetSubFolderList() == []:
-                pool.DeleteFolders([folder])
+        except SaveUnconfirmed:
+            # An uncertain output may depend on this still. Keep the file and
+            # media-pool item and propagate the original non-retryable state.
             raise
-        finally:
-            if prior:
-                pool.SetCurrentFolder(prior)
+        except Exception as exc:
+            issues = bridge._restore_selection(project, pool, prior)
+            try:
+                _require(bridge.current_project_id() == prior.project_id, "工程已切换，未清理定格素材。")
+                removed = False
+                if owns_media and still is not None and str(still.GetClipProperty("Usage") or "0") == "0":
+                    _require(bridge.current_project_id() == prior.project_id, "工程已切换，未清理定格素材。")
+                    removed = bool(pool.DeleteClips([still]))
+                    _require(removed, "取帧素材未能从媒体池清理。")
+                if owns_file and (removed or not attempted_import and still is None):
+                    path.unlink(missing_ok=True)
+                    if not any(path.parent.iterdir()):
+                        path.parent.rmdir()
+                for added in created:
+                    if not issues and added.GetClipList() == [] and added.GetSubFolderList() == []:
+                        _require(bridge.current_project_id() == prior.project_id, "工程已切换，未清理定格媒体夹。")
+                        _require(pool.DeleteFolders([added]), "未能清理定格媒体夹。")
+            except Exception as error:
+                issues.append(str(error))
+            if issues:
+                raise ResolveConnectionError(f"{exc}。{'。'.join(issues)}") from exc
+            raise
 
 
 def _freeze_media(plan: dict) -> dict:
@@ -874,14 +886,18 @@ def _export_seed(bridge: ResolveBridge, plan: dict, seed: Path, name: str) -> di
                  "尾帧原素材的媒体池 ID 已改变，请重新预览。")
         source = bridge._find_timeline_obj(project, tl_id=plan["timeline_id"])
         _require(source is not None, "原时间线已不存在。")
-        prior = project.GetCurrentTimeline()
+        prior = _Selection.capture(plan["project_id"], project, pool)
+        previous_ids = bridge._timeline_ids(project)
+        _require({prior.timeline_id, plan['timeline_id']} <= previous_ids, "原时间线不在当前工程中，未开始写入。")
         scratch = None
+        failure = None
         try:
             activate_timeline(project, source)
-            scratch = source.DuplicateTimeline(name)
-            if not scratch or not scratch.GetUniqueId() or scratch.GetUniqueId() == source.GetUniqueId():
-                scratch = None
-                raise ResolveConnectionError("无法确认独立的尾帧工作时间线。")
+            _require(bridge.current_project_id() == prior.project_id, "工程已切换，未建立工作时间线。")
+            candidate = source.DuplicateTimeline(name)
+            scratch_id = candidate.GetUniqueId() if candidate else None
+            _require(scratch_id and scratch_id not in previous_ids, "无法确认独立的尾帧工作时间线。")
+            scratch = candidate
             activate_timeline(project, scratch)
             for kind, target in (("video", overlay["video_track"]), ("audio", overlay["audio_track"])):
                 count = int(scratch.GetTrackCount(kind) or 0)
@@ -929,18 +945,25 @@ def _export_seed(bridge: ResolveBridge, plan: dict, seed: Path, name: str) -> di
                     f"工作副本尾帧 {kind} 源帧范围不符，素材为 {overlay_src}..{last}，实际 {lo}..{hi}。")
             bridge.export_drt(scratch, seed)
             return sources
+        except Exception as exc:
+            failure = exc
+            raise
         finally:
-            try:
-                if prior is not None:
-                    activate_timeline(project, prior)
-            finally:
-                if scratch is not None:
-                    scratch_id = scratch.GetUniqueId()
+            issues = bridge._restore_selection(project, pool, prior)
+            if scratch is not None:
+                try:
+                    _require(scratch.GetUniqueId() == scratch_id, "工作时间线身份已改变，未清理。")
+                    _require(bridge.current_project_id() == prior.project_id, "工程已切换，未清理工作时间线。")
                     pool.DeleteTimelines([scratch])
                     _require(
                         bridge._find_timeline_obj(project, tl_id=scratch_id) is None,
                         f"工作时间线「{name}」未能清理，尾帧结果未保存。",
                     )
+                except Exception as error:
+                    issues.append(str(error))
+            if issues:
+                prefix = f"{failure}。" if failure else ""
+                raise ResolveConnectionError(prefix + "。".join(issues)) from failure
 
 
 def _verify_drt(path: Path, plan: dict, patch: dict) -> dict:
@@ -1145,4 +1168,5 @@ def _write_endframe(bridge: ResolveBridge, plan: dict, work_dir: Path, conflict_
         "ok": True, "timeline_id": imported["timeline_id"], "timeline_name": imported["timeline_name"],
         "bin_name": imported["bin_name"], "archived_previous_as": imported.get("archived_previous_as"),
         "drt_patch": patch, "warnings": plan["warnings"], **imported["verification"],
+        **({"restore_warning": imported["restore_warning"]} if imported.get("restore_warning") else {}),
     }

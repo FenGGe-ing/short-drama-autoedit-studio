@@ -117,6 +117,8 @@ class WorkspaceActions:
         with self.native_access():
             presets = {} if score else self.kit.list_presets()
             current = _directory(self.kit.bridge, self.catalog, p.get("refresh") is True)
+        if not score:
+            current = {**current, 'save_unconfirmed_locks': self.kit.save_unconfirmed_locks()}
         return {**current, **presets}
 
     def _details(self, p):
@@ -220,6 +222,8 @@ class WorkspaceActions:
                         if key is not None and not script["episodes"].get(str(key)):
                             raise ValueError(f"第 {key} 集没有读到对白，请核对剧本或明确选择「仅听写」。")
                     payload["script_mapping"] = {identity: matched[identity] for identity in selected}
+            # Before importing even a shared tail asset, require an eligible source.
+            self.kit.check_submission(timeline_set['project_id'], selected)
             if kind != "subtitles":
                 if self.catalog is not None and self.kit.bridge.current_project_id() != p["project_id"]:
                     raise ValueError("导入尾帧前达芬奇工程已切换，请刷新时间线。")
@@ -244,12 +248,17 @@ class WorkspaceActions:
                 if action == "start":
                     return self._submit(p)
                 return self.kit.adjust_endframe(p["job_id"], p["episode"], p["offset"])
+        if action == 'acknowledge_save':
+            self._require_idle()
+            with self.native_access():
+                return self.kit.acknowledge_save(p)
         if action == "recent":
             return self.kit.list_jobs(limit=12)
         job_id = p["job_id"]
         if action == "poll":
             events = self.kit.list_events(job_id, p.get("after", 0))
-            return {"job": self.kit.get_job(job_id), "events": events}
+            job = self.kit.get_job(job_id)
+            return {"job": job, "events": events, 'save_unconfirmed_locks': job['save_unconfirmed_locks']}
         if action == "cancel":
             return self.kit.cancel_job(job_id)
         if action in {"commit", "retry", "save_cue"}:

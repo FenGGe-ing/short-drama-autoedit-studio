@@ -9,7 +9,9 @@ from itertools import accumulate
 import re
 
 from .linebreak_engine import clean_subtitle_text
-from .script_parser import _CLAUSE_BOUNDARY, _anchored_gaps, _script_reference, episode_hotwords, workspace_dialogue
+from .script_parser import (
+    _CLAUSE_BOUNDARY, _anchored_gaps, _row_gap_shifts, _script_reference, episode_hotwords, workspace_dialogue,
+)
 
 
 class ScriptLines(list[str]):
@@ -71,11 +73,33 @@ def _unique_anchor(anchor: str, script: str, recognized: str) -> bool:
     )
 
 
+def _shared_edge(neighbor: Sequence[str] | None, heard: str, boundary: int, *, before: bool) -> int:
+    """Count mapped characters also aligned to a contiguous neighbouring utterance.
+
+    A competing match must cross the mapped boundary, not just contain the
+    same word elsewhere. With a separate repetition it stops at the seam.
+    This is negative evidence, independent of the threshold for adding rows.
+    """
+    if not neighbor or not 0 < boundary < len(heard):
+        return 0
+    script = _script_reference(neighbor)[0]
+    start = max(0, boundary - len(script))
+    window = heard[start:boundary + len(script)]
+    for a, b, size in SequenceMatcher(None, window, script, autojunk=False).get_matching_blocks():
+        left, right = start + a, start + a + size
+        if left < boundary < right:
+            if before and b + size == len(script):
+                return right - boundary
+            if not before and b == 0:
+                return boundary - left
+    return 0
+
+
 def _neighbor_count(
     lines: Sequence[str] | None, fragment: str, recognized: str, current: str,
     other: Sequence[str] | None, *, before: bool,
 ) -> int:
-    """Only a unique, contiguous suffix/head with strong coverage can extend a script."""
+    """Only a unique contiguous suffix/head can extend the mapped episode."""
     if not lines or len(fragment) < 12:
         return 0
     row_sizes = [len(clean_subtitle_text(row)) for row in lines]
@@ -124,28 +148,53 @@ def _select(lines: ScriptLines, recognized: str) -> ScriptLines:
         result.selection = lines.selection
         return result
     current = _script_reference(lines)[0]
-    blocks = [b for b in SequenceMatcher(None, recognized, current, autojunk=False).get_matching_blocks()
-              if b.size >= 4]
+    matches = SequenceMatcher(None, recognized, current, autojunk=False).get_matching_blocks()[:-1]
+    if not matches:
+        return lines.selected(0, 0)
+    head, tail = matches[0], matches[-1]
+    shared_head = shared_tail = 0
+    if head.b == 0:
+        shared_head = min(head.size, _shared_edge(lines.previous, recognized, head.a, before=True))
+    if tail.b + tail.size == len(current):
+        shared_tail = min(tail.size, _shared_edge(lines.following, recognized, tail.a + tail.size, before=False))
+
+    blocks = [b for b in matches if b.size >= 4]
     before = after = 0
     # Confirm the mapped episode independently before trying either neighboring edge.
     if sum(b.size for b in blocks) >= 12:
         best = max(blocks, key=lambda block: block.size)
         anchor = recognized[best.a:best.a + best.size]
-        if not _unique_anchor(anchor, current, recognized):
-            return lines.selected(0, 0)
+        independent = _unique_anchor(anchor, current, recognized) and not any(
+            neighbour and anchor in _script_reference(neighbour)[0]
+            for neighbour in (lines.previous, lines.following))
         first, last = blocks[0], blocks[-1]
-        if first.b <= 5 and first.a > first.b:
+        # An ASR mismatch allowance may cover part of a word, not an entire
+        # missing first/last reply of the mapped episode.
+        if (independent and not shared_head and first.b <= 5 and first.a > first.b
+                and first.b < len(clean_subtitle_text(lines[0]))):
             before = _neighbor_count(
                 lines.previous, recognized[:first.a - first.b], recognized,
                 current, lines.following, before=True,
             )
         remaining = len(current) - last.b - last.size
-        if remaining <= 5:
+        if independent and not shared_tail and remaining <= 5 and remaining < len(clean_subtitle_text(lines[-1])):
             after = _neighbor_count(
                 lines.following, recognized[last.a + last.size + remaining:], recognized,
                 current, lines.previous, before=False,
             )
-    return lines.selected(before, after)
+    selected = lines.selected(before, after)
+    if shared_head or shared_tail:
+        # Suppress only rows without any independent spoken part. Keep real
+        # turns inside the rest of the mapped episode and the original snapshot.
+        roles = list(selected.speakers)
+        start = 0
+        for i, row in enumerate(lines, before):
+            end = start + len(clean_subtitle_text(row))
+            if end <= shared_head or start >= len(current) - shared_tail:
+                roles[i] = ""
+            start = end
+        selected.speakers = tuple(roles)
+    return selected
 
 
 def _project_edges(
@@ -170,7 +219,18 @@ def _project_edges(
         commas.discard(offset)
     projected, sentences = set(), set()
     alignment = SequenceMatcher(None, revised, script, autojunk=False)
-    for gap in _anchored_gaps(lines, revised, script, clauses, alignment.get_opcodes()).values():
+    ops = alignment.get_opcodes()
+    rows = set(accumulate(len(clean_subtitle_text(line)) for line in lines))
+    # A common prefix may have been assigned to an entirely absent reply.
+    # Even if that reply is too uncertain for a review hint (third speaker),
+    # the alternative exact match still invalidates a forced change of speaker.
+    ambiguous = set()
+    for i, (tag, a, _, _, _) in enumerate(ops):
+        if tag == "insert" and (steps := _row_gap_shifts(script, rows, ops, i, flank=1)):
+            # Every offset within the shared span can move to a different
+            # speaker, including intermediate boundaries of multi-row repeats.
+            ambiguous.update(range(a + min(0, *steps), a + max(0, *steps) + 1))
+    for gap in _anchored_gaps(lines, revised, script, clauses, ops).values():
         if gap.spoken_edge is not None:
             projected.add(gap.spoken_edge)
             if gap.script_edge in strong:
@@ -200,7 +260,7 @@ def _project_edges(
                     projected.add(a + edge - b)
                     if edge in strong:
                         sentences.add(a + edge - b)
-    return projected, sentences
+    return projected - ambiguous, sentences
 
 
 def resolve_reference(

@@ -23,7 +23,7 @@ function compile(name) {
   return code.get(name);
 }
 const noView = () => null;
-function createFixture() {
+function createFixture({ probeResults = false } = {}) {
   const s = { traces: [], notices: [], calls: [], writes: [], closed: [], timers: new Map() };
   let id = 0;
   const native = new EventTarget();
@@ -76,8 +76,10 @@ function createFixture() {
   const app = deps["@/store/appStore"] = deps["./appStore"] = load("store/appStore.tsx");
   deps["./timelineDetails"] = load("store/timelineDetails.ts");
   const { useScoreWorkspace } = load("store/scoreWorkspace.ts");
+  deps["@/store/subtitleSaveLocks"] = deps["./subtitleSaveLocks"] = load("store/subtitleSaveLocks.ts");
   const { useSubtitleWorkspace } = load("store/subtitleWorkspace.ts");
   const { FloatingDock } = load("components/layout/FloatingDock.tsx");
+  if (probeResults) deps["@/views/SubtitleTailResults"] = load("views/SubtitleTailResults.tsx");
   const { SubtitleTailView, SubtitleTailDock } = load("views/SubtitleTailView.tsx");
   const version = s.lib.UI_VERSION;
   const environment = { hasAsrRuntime: true, hasResolve: true, hasBundledModel: true, jobScriptExists: true,
@@ -118,11 +120,19 @@ function createFixture() {
   };
   const root = createRoot({ nodeType: 1, tagName: "DIV", addEventListener() {},
     ownerDocument: { nodeType: 9, addEventListener() {}, defaultView: native } });
+  function ResultsProbe(props) {
+    s.results = deps["@/views/SubtitleTailResults"].SubtitleTailResults(props);
+    return null;
+  }
   function SubtitleProbe() {
     // Execute the actual view hooks and read the actual element props. Do not render any UI.
     const props = {workspace:s.sub,scoreBusy:s.score.busy};
     s.view = SubtitleTailView(props);
     s.dock = SubtitleTailDock(props);
+    s.results = undefined;
+    if (probeResults && s.sub.job) {
+      return createElement(ResultsProbe, propsOf(s.view, p => p.job === s.sub.job && p.workspace === s.sub));
+    }
     return null;
   }
   function EditProbe() {

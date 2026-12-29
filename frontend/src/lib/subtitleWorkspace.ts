@@ -1,5 +1,5 @@
 export type SubtitleAction = "overview" | "timeline_details" | "parse_script" | "start" | "poll" | "recent" |
-  "commit" | "retry" | "cancel" | "cues" | "save_cue" | "adjust_tail" | "thumb";
+  "commit" | "retry" | "cancel" | "cues" | "save_cue" | "adjust_tail" | "thumb" | "acknowledge_save";
 export type SubtitleMode = "subtitles" | "endframe" | "pipeline";
 export type WriteStage = "subtitle" | "endframe";
 
@@ -20,7 +20,23 @@ export interface Timeline {
   audio_tracks: { index: number; name: string; enabled: boolean; clip_count: number }[];
 }
 
-export interface WorkspaceOverview {
+export interface SaveLock {
+  project_id: string;
+  source_timeline_id: string;
+  timeline_id: string;
+  job_id: string;
+  stage: WriteStage;
+  related_timeline_ids?: string[];
+  message: string;
+}
+
+export type SaveIdentity = Omit<SaveLock, "message" | "related_timeline_ids">;
+
+export interface SaveSnapshot {
+  save_unconfirmed_locks?: SaveLock[];
+}
+
+export interface WorkspaceOverview extends SaveSnapshot {
   project_id: string;
   catalog_revision?: string;
   project_name: string;
@@ -62,8 +78,15 @@ export interface TailPreview {
   frame_probe?: { checked?: boolean; black_frame_warning?: boolean; recommended_offset?: number };
 }
 
+interface SavedTimeline {
+  timeline_id?: string;
+  timeline_name?: string;
+  restore_warning?: string;
+}
+
 export interface SubtitleEpisode {
   ep_key: string;
+  timeline_id: string;
   timeline_name: string;
   fps: number;
   status: string;
@@ -77,8 +100,10 @@ export interface SubtitleEpisode {
     };
   };
   result: {
-    subtitle?: { timeline_name?: string; written_cues?: number; skipped_error_cues?: number; review_markers?: number };
-    endframe?: { timeline_name?: string };
+    save_unconfirmed?: { stage: WriteStage; timeline_id: string; timeline_name: string; message: string };
+    save_acknowledged?: SaveIdentity & { acknowledged_at: string; evidence: { stage: WriteStage; timeline_id: string; timeline_name: string; message: string } };
+    subtitle?: SavedTimeline & { written_cues?: number; skipped_error_cues?: number; review_markers?: number };
+    endframe?: SavedTimeline;
   };
   can_edit_subtitle: boolean;
   can_commit_subtitle: boolean;
@@ -94,7 +119,8 @@ export interface SubtitleJobSummary {
   created_at?: number;
 }
 
-export interface SubtitleJob extends SubtitleJobSummary {
+export interface SubtitleJob extends SubtitleJobSummary, SaveSnapshot {
+  project_id?: string;
   episodes: SubtitleEpisode[];
 }
 

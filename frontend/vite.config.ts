@@ -3,6 +3,7 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { liquidGlassTheme } from "./vite.liquid-glass-theme";
+import { uiReceipt } from "./vite.ui-receipt";
 
 export default defineConfig({
   base: "./",
@@ -10,6 +11,7 @@ export default defineConfig({
     liquidGlassTheme(path.resolve(__dirname, "src/components/liquid-glass/glass-layer.tsx")),
     react(),
     tailwindcss(),
+    uiReceipt(__dirname),
   ],
   resolve: {
     alias: {

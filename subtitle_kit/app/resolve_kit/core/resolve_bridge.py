@@ -10,7 +10,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 from ..config import AppConfig, discover_resolve_sdk, load_app_config, load_fallback_subtitle_preset
 from ..engines import asr_verify_tool, patch_drt_subtitles
@@ -19,6 +19,40 @@ from .script_parser import workspace_episode
 
 class ResolveConnectionError(RuntimeError):
     """Raised when DaVinci Resolve is unreachable or External Scripting is disabled."""
+
+
+class SaveUnconfirmed(ResolveConnectionError):
+    """A timeline may exist, but the caller must not publish, retry or roll it back."""
+
+    def __init__(self, timeline_id: str, timeline_name: str, reason: str):
+        self.timeline_id = timeline_id
+        self.timeline_name = timeline_name
+        super().__init__(f"{reason}。时间线「{timeline_name}」待人工确认，请核对原工程和保存状态，勿重复写入。")
+
+
+class _Selection(NamedTuple):
+    project_id: str
+    folder: Any
+    folder_id: str
+    timeline: Any
+    timeline_id: str
+    timecode: str
+
+    @classmethod
+    def capture(cls, project_id, project, mp):
+        # A null read is indistinguishable from no selection. Resolve cannot
+        # restore an empty selection after activating a timeline, so fail closed.
+        try:
+            folder = mp.GetCurrentFolder()
+            folder_id = folder.GetUniqueId() if folder is not None else None
+            timeline = project.GetCurrentTimeline()
+            timeline_id = timeline.GetUniqueId() if timeline is not None else None
+            timecode = timeline.GetCurrentTimecode() if timeline is not None else None
+        except Exception as exc:
+            raise ResolveConnectionError(f"无法读取原媒体夹、时间线或播放位置，未开始操作：{exc}") from exc
+        if not folder_id or not timeline_id or not timecode:
+            raise ResolveConnectionError("无法确认原媒体夹、时间线或播放位置，未开始操作。请先选中时间线再重试。")
+        return cls(project_id, folder, folder_id, timeline, timeline_id, timecode)
 
 
 def activate_timeline(project: Any, timeline: Any) -> None:
@@ -270,13 +304,12 @@ class ResolveBridge:
             if tl is None:
                 raise ResolveConnectionError(f"未找到时间线 ID: {tl_id}")
 
-            prev_tl = project.GetCurrentTimeline()
-            switched = False
-            if prev_tl is None or prev_tl.GetUniqueId() != tl.GetUniqueId():
-                if not project.SetCurrentTimeline(tl):
-                    raise ResolveConnectionError(f"无法读取时间线「{tl.GetName()}」。")
-                switched = True
+            prior = _Selection.capture(self._project_id(project), project, mp)
+            if prior.timeline_id == tl.GetUniqueId():
+                prior = None
             try:
+                if prior is not None:
+                    activate_timeline(project, tl)
                 bin_map = self._build_clip_bin_map(mp)
                 fps = float(tl.GetSetting("timelineFrameRate") or 25.0)
 
@@ -336,7 +369,7 @@ class ResolveBridge:
                 a_tracks = [_read_track("audio", i) for i in range(1, int(tl.GetTrackCount("audio") or 0) + 1)]
                 s_tracks = [_read_track("subtitle", i) for i in range(1, int(tl.GetTrackCount("subtitle") or 0) + 1)]
 
-                return {
+                result = {
                     "id": tl.GetUniqueId(),
                     "project_id": self._project_id(project),
                     "name": tl.GetName(),
@@ -350,12 +383,13 @@ class ResolveBridge:
                     "audio_tracks": a_tracks,
                     "subtitle_tracks": s_tracks,
                 }
-            finally:
-                if switched and prev_tl is not None:
-                    try:
-                        project.SetCurrentTimeline(prev_tl)
-                    except Exception:
-                        pass
+            except Exception as exc:
+                if prior is not None and (issues := self._restore_selection(project, mp, prior)):
+                    raise ResolveConnectionError(f"{exc}。{'。'.join(issues)}。") from exc
+                raise
+            if prior is not None and (issues := self._restore_selection(project, mp, prior)):
+                raise ResolveConnectionError("。".join(issues))
+            return result
 
     def find_media_pool_clip(
         self,
@@ -433,9 +467,9 @@ class ResolveBridge:
 
             raise ResolveConnectionError(f"媒体池中未找到素材：{path_parts or filename or media_pool_id}")
 
-    def ensure_bin(self, bin_name: str, *, created_bins: list | None = None) -> Any:
-        with self._lock:
-            _, _, mp = self.connect()
+    def ensure_bin(self, bin_name: str, *, created_bins: list | None = None,
+                   expected_project_id: str | None = None) -> Any:
+        with self.project_scope(expected_project_id) as (_, _, mp):
             root = mp.GetRootFolder()
             hits = [f for f in (root.GetSubFolderList() or []) if f.GetName() == bin_name]
             if len(hits) > 1:
@@ -461,7 +495,7 @@ class ResolveBridge:
 
     def _route_drt_media(
         self, pool: Any, timeline: Any, destination: Any, episode: str,
-        previous: dict[str, str], overlay_path: str | None, created_bins: list,
+        previous: dict[str, str], overlay_path: str | None, created_bins: list, project_id: str,
     ) -> None:
         """Move only new media-pool IDs actually referenced by this imported timeline."""
         timeline_clip_id = timeline.GetMediaPoolItem().GetUniqueId()
@@ -496,7 +530,7 @@ class ResolveBridge:
         for items, name in ((shared, None), (local, episode)):
             if not items:
                 continue
-            folder = self.ensure_bin(name, created_bins=created_bins) if name else root
+            folder = self.ensure_bin(name, created_bins=created_bins, expected_project_id=project_id) if name else root
             expected = {clip.GetUniqueId() for clip in items}
             if not pool.MoveClips(items, folder):
                 raise ResolveConnectionError("无法归档回导时新增的关联素材。")
@@ -513,6 +547,89 @@ class ResolveBridge:
             if timeline is None:
                 raise ResolveConnectionError(f"源时间线 ID {tl_id} 已不存在。")
             return self.export_drt(timeline, out_path)
+
+    def _restore_selection(self, project, mp, selection: _Selection) -> list[str]:
+        """Restore the bin last: selecting a timeline can itself change the bin."""
+        project_id, folder, folder_id, timeline, timeline_id, timecode = selection
+        issues = []
+        try:
+            if self.current_project_id() != project_id:
+                return ["工程已切换，未恢复原选择"]
+            if timeline is not None:
+                active = project.GetCurrentTimeline()
+                if active is None or active.GetUniqueId() != timeline_id:
+                    if not project.SetCurrentTimeline(timeline):
+                        raise ResolveConnectionError("无法切回原时间线")
+                    active = project.GetCurrentTimeline()
+                if active is None or active.GetUniqueId() != timeline_id:
+                    raise ResolveConnectionError("未选中原时间线")
+                if active.GetCurrentTimecode() != timecode and not active.SetCurrentTimecode(timecode):
+                    raise ResolveConnectionError("无法恢复播放位置")
+        except Exception as exc:
+            issues.append(f"恢复时间线或播放位置失败：{exc}")
+        try:
+            if self.current_project_id() != project_id:
+                return [*issues, "工程已切换，未恢复原媒体夹"]
+            current = mp.GetCurrentFolder()
+            if current is None or current.GetUniqueId() != folder_id:
+                if not mp.SetCurrentFolder(folder):
+                    raise ResolveConnectionError("无法切回原媒体夹")
+            if mp.GetCurrentFolder().GetUniqueId() != folder_id:
+                raise ResolveConnectionError("当前媒体夹与原夹不符")
+        except Exception as exc:
+            issues.append(f"恢复媒体夹失败：{exc}")
+        if timeline is not None and not issues:
+            try:
+                active = project.GetCurrentTimeline()
+                if (active is None or active.GetUniqueId() != timeline_id
+                        or active.GetCurrentTimecode() != timecode):
+                    issues.append("原时间线或播放位置回读不符")
+            except Exception as exc:
+                issues.append(f"时间线回读失败：{exc}")
+        return issues
+
+    @staticmethod
+    def _timeline_ids(project) -> set[str]:
+        """Only a new ID outside a complete snapshot can be owned for rollback."""
+        count = int(project.GetTimelineCount() or 0)
+        ids = set()
+        for i in range(1, count + 1):
+            timeline = project.GetTimelineByIndex(i)
+            uid = timeline.GetUniqueId() if timeline is not None else None
+            if not uid or uid in ids:
+                raise ResolveConnectionError("无法确认现有时间线身份，未开始写入。")
+            ids.add(uid)
+        if not ids:
+            raise ResolveConnectionError("无法读取现有时间线，未开始写入。")
+        return ids
+
+    def _save_output(self, resolve, project_id: str, timeline_id: str, name: str) -> None:
+        # SaveProject acts on the manager's current project. The SDK does not
+        # atomically bind an ID to the call: a switch away and back entirely
+        # inside it cannot be detected, even with both identity checks.
+        try:
+            manager = resolve.GetProjectManager()
+            before = self.current_project_id()
+        except Exception as exc:
+            raise SaveUnconfirmed(timeline_id, name, "最终命名后无法核实工程，未执行保存") from exc
+        if before != project_id:
+            raise SaveUnconfirmed(timeline_id, name, "最终命名后工程已切换，未执行保存")
+        failure = None
+        try:
+            saved = manager.SaveProject()
+        except Exception as exc:
+            failure = exc
+            saved = None
+        try:
+            after = self.current_project_id()
+        except Exception as exc:
+            raise SaveUnconfirmed(timeline_id, name, "保存调用后无法读取工程身份，保存归属不明") from exc
+        if after != project_id:
+            raise SaveUnconfirmed(timeline_id, name, "保存期间工程已切换，保存归属不明") from failure
+        if saved is False:
+            raise ResolveConnectionError("Resolve 未能保存当前工程。")
+        if saved is not True:
+            raise SaveUnconfirmed(timeline_id, name, "保存调用未返回可靠结果") from failure
 
     def import_drt_safely(
         self,
@@ -544,38 +661,38 @@ class ResolveBridge:
                 folder.GetName() == target_bin_name for folder in mp.GetRootFolder().GetSubFolderList() or []
             ):
                 raise ResolveConnectionError(f"目标时间线「{final_name}」已存在，无法归档到其他媒体夹。")
-            target_bin = self.ensure_bin(target_bin_name, created_bins=created_bins)
-            archived_as = None
-            if existing is not None:
-                ex_id = existing.GetUniqueId()
-                existing_mpi = existing.GetMediaPoolItem()
-                in_target = existing_mpi and self._bin_has_clip(target_bin, existing_mpi.GetUniqueId())
-                may_archive = conflict_policy == "archive" or (
-                    conflict_policy in {"archive_owned", "replace_owned"} and owns == ex_id
-                )
-                if not in_target or not may_archive:
-                    raise ResolveConnectionError(f"目标时间线「{final_name}」已存在。请确认归档方式或更改输出命名。")
-                archived_as = f"旧_{final_name}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+            # AddSubFolder can select the new folder even before SetCurrentFolder.
+            prior = _Selection.capture(project_id, project, mp)
 
-            prior_folder = mp.GetCurrentFolder()
-            prior_timeline = project.GetCurrentTimeline()
-            previous_ids = {
-                item.GetUniqueId()
-                for i in range(1, int(project.GetTimelineCount() or 0) + 1)
-                if (item := project.GetTimelineByIndex(i)) is not None
-            }
-            imported = None
+            previous_ids = self._timeline_ids(project)
+            if prior.timeline_id not in previous_ids:
+                raise ResolveConnectionError("原时间线不在当前工程中，未开始写入。")
+            imported = archived_as = None
             archived = False
             try:
-                if not mp.SetCurrentFolder(target_bin):
+                target_bin = self.ensure_bin(target_bin_name, created_bins=created_bins, expected_project_id=project_id)
+                if existing is not None:
+                    ex_id = existing.GetUniqueId()
+                    existing_mpi = existing.GetMediaPoolItem()
+                    in_target = existing_mpi and self._bin_has_clip(target_bin, existing_mpi.GetUniqueId())
+                    may_archive = conflict_policy == "archive" or (
+                        conflict_policy in {"archive_owned", "replace_owned"} and owns == ex_id
+                    )
+                    if not in_target or not may_archive:
+                        raise ResolveConnectionError(f"目标时间线「{final_name}」已存在。请确认归档方式或更改输出命名。")
+                    archived_as = f"旧_{final_name}_{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+                target_id = target_bin.GetUniqueId()
+                if (not target_id or not mp.SetCurrentFolder(target_bin)
+                        or mp.GetCurrentFolder().GetUniqueId() != target_id):
                     raise ResolveConnectionError(f"无法定位媒体夹「{target_bin_name}」。")
                 staging_name = f"tmp_rk_{uuid.uuid4().hex[:12]}"
-                imported = mp.ImportTimelineFromFile(str(drt_path), {"timelineName": staging_name})
-                if imported is None:
+                candidate = mp.ImportTimelineFromFile(str(drt_path), {"timelineName": staging_name})
+                if candidate is None:
                     raise ResolveConnectionError("Resolve 无法导入处理后的 DRT。")
-                if not imported.GetUniqueId() or imported.GetUniqueId() in previous_ids:
-                    imported = None
+                imported_id = candidate.GetUniqueId()
+                if not imported_id or imported_id in previous_ids:
                     raise ResolveConnectionError("Resolve 未返回新导入的时间线 ID。")
+                imported = candidate
                 if imported.GetName() != staging_name:
                     imported.SetName(staging_name)
                     if imported.GetName() != staging_name:
@@ -592,17 +709,21 @@ class ResolveBridge:
                         imported.SetSetting("useCustomSettings", setting)
                         if str(imported.GetSetting("useCustomSettings")) != setting:
                             raise ResolveConnectionError("导入后无法还原时间线的自定义设置。")
-                if not project.SetCurrentTimeline(imported):
-                    raise ResolveConnectionError("无法读取新导入的时间线。")
+                activate_timeline(project, imported)
                 if episode:
                     if self.current_project_id() != project_id:
                         raise ResolveConnectionError("回导后 Resolve 工程已切换。")
-                    self._route_drt_media(mp, imported, target_bin, episode, previous_media, overlay_path, created_bins)
+                    self._route_drt_media(mp, imported, target_bin, episode, previous_media, overlay_path,
+                                          created_bins, project_id)
                     if not self._bin_has_clip(target_bin, mpi.GetUniqueId()):
                         raise ResolveConnectionError("归档关联素材后未找到目标时间线。")
                 verified = verify(imported) if verify else None
-                if self.current_project_id() != project_id:
-                    raise ResolveConnectionError("验收过程中 Resolve 工程已切换。")
+                try:
+                    verified_project_id = self.current_project_id()
+                except Exception as exc:
+                    raise SaveUnconfirmed(imported_id, staging_name, "验收后无法核实工程，未执行保存") from exc
+                if verified_project_id != project_id:
+                    raise SaveUnconfirmed(imported_id, staging_name, "验收过程中 Resolve 工程已切换，未执行保存")
                 if archived_as:
                     existing.SetName(archived_as)
                     archived = existing.GetName() == archived_as
@@ -611,38 +732,57 @@ class ResolveBridge:
                 imported.SetName(final_name)
                 if imported.GetName() != final_name:
                     raise ResolveConnectionError(f"无法命名输出时间线「{final_name}」。")
-                if not resolve.GetProjectManager().SaveProject():
-                    raise ResolveConnectionError("Resolve 未能保存当前工程。")
-                return {
-                    "timeline": imported,
-                    "timeline_id": imported.GetUniqueId(),
-                    "timeline_name": final_name,
-                    "bin_name": target_bin_name,
-                    "archived_previous_as": archived_as,
-                    "verification": verified,
-                }
+                self._save_output(resolve, project_id, imported_id, final_name)
+            except SaveUnconfirmed:
+                # Even a later successful reconnect cannot prove ownership at save time.
+                raise
             except Exception as exc:
                 cleanup = []
-                if imported is not None and not mp.DeleteTimelines([imported]):
-                    cleanup.append(f"暂存时间线「{imported.GetName()}」还在工程中")
-                if archived:
-                    existing.SetName(final_name)
-                    if existing.GetName() != final_name:
-                        cleanup.append(f"旧时间线可在「{archived_as}」找到")
-                if created_bins and prior_folder:
-                    mp.SetCurrentFolder(prior_folder)
-                for folder in created_bins:
-                    if folder.GetClipList() == [] and folder.GetSubFolderList() == []:
-                        if not mp.DeleteFolders([folder]):
-                            cleanup.append(f"新增空媒体夹「{folder.GetName()}」未能清理")
+                def check_rollback_project():
+                    if self.current_project_id() != project_id:
+                        raise ResolveConnectionError("工程已切换，停止清理暂存项")
+
+                try:
+                    check_rollback_project()
+                    if imported is not None and not mp.DeleteTimelines([imported]):
+                        cleanup.append(f"暂存时间线「{imported.GetName()}」还在工程中")
+                    if archived:
+                        check_rollback_project()
+                        existing.SetName(final_name)
+                        if existing.GetName() != final_name:
+                            cleanup.append(f"旧时间线可在「{archived_as}」找到")
+                    if created_bins:
+                        check_rollback_project()
+                        if mp.GetCurrentFolder().GetUniqueId() != prior.folder_id:
+                            if (not mp.SetCurrentFolder(prior.folder)
+                                    or mp.GetCurrentFolder().GetUniqueId() != prior.folder_id):
+                                raise ResolveConnectionError("未能选回原夹，保留新增媒体夹")
+                        for folder in created_bins:
+                            if folder.GetClipList() == [] and folder.GetSubFolderList() == []:
+                                check_rollback_project()
+                                if not mp.DeleteFolders([folder]):
+                                    cleanup.append(f"新增空媒体夹「{folder.GetName()}」未能清理")
+                except Exception as error:
+                    cleanup.append(f"回滚未完成：{error}")
+                cleanup.extend(self._restore_selection(project, mp, prior))
                 if cleanup:
                     raise ResolveConnectionError(f"{exc}。{'。'.join(cleanup)}。") from exc
                 raise
-            finally:
-                if prior_timeline:
-                    project.SetCurrentTimeline(prior_timeline)
-                if prior_folder:
-                    mp.SetCurrentFolder(prior_folder)
+
+            # Publication has succeeded. Never roll it back or invite a duplicate
+            # write merely because the user's selection could not be restored.
+            result = {
+                "timeline": imported,
+                "timeline_id": imported_id,
+                "timeline_name": final_name,
+                "bin_name": target_bin_name,
+                "archived_previous_as": archived_as,
+                "verification": verified,
+            }
+            issues = self._restore_selection(project, mp, prior)
+            if issues:
+                result["restore_warning"] = f"时间线「{final_name}」已保存，请勿重复写入。{'。'.join(issues)}。"
+            return result
 
     @staticmethod
     def _bin_has_clip(folder: Any, clip_id: str) -> bool:

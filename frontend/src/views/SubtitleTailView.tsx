@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import { Captions, Check, Film, Loader2, Play, RefreshCw, Square } from "lucide-react";
 import { GlassButtonGroup, GlassButtonGroupItem } from "@/components/liquid-glass/glass-button-group";
 import { GlassSelect } from "@/components/liquid-glass/glass-select";
@@ -11,8 +12,9 @@ import { WorkspaceScriptField } from "@/components/ui/workspace-script-field";
 import { bridge } from "@/lib/bridge";
 import { scoreSourceMarks } from "@/lib/scoreWorkspace";
 import {
-  SUBTITLE_MODES, SUBTITLE_STATES, type SubtitleJob, type WorkspaceForm,
+  SUBTITLE_MODES, SUBTITLE_STATES, type SaveLock, type SubtitleJob, type WorkspaceForm,
 } from "@/lib/subtitleWorkspace";
+import { acknowledged, lockKey, matchesPending } from "@/store/subtitleSaveLocks";
 import { useAppStore } from "@/store/appStore";
 import type { SubtitleWorkspaceState } from "@/store/subtitleWorkspace";
 import { SubtitleTailResults } from "@/views/SubtitleTailResults";
@@ -26,7 +28,7 @@ function needsMapping(workspace: SubtitleWorkspaceState) {
 function canStart(workspace: SubtitleWorkspaceState, editBusy: boolean) {
   return !editBusy && !workspace.busy && !workspace.pending && !workspace.writesBlocked && workspace.catalogReady &&
     workspace.overview?.project_id && workspace.timelines.length > 0 && workspace.timelines.length <= 250 &&
-    !workspace.trackBlocked && !needsMapping(workspace) &&
+    !workspace.autoWriteBlocked && !workspace.trackBlocked && !needsMapping(workspace) &&
     (workspace.form.mode === "endframe" || (!workspace.scriptBinding.blocked &&
       (!workspace.form.scriptPath.trim() || workspace.form.script)));
 }
@@ -62,6 +64,19 @@ function TailPath({ label, value, placeholder, disabled, onChange }: {
 export function SubtitleTailView({ workspace, scoreBusy }: { workspace: SubtitleWorkspaceState; scoreBusy: boolean }) {
   const { runtime, activity } = useAppStore();
   const { overview, form, setForm, timelines, setTimelines, job } = workspace;
+  const [confirmation, setConfirmation] = useState<{ lock: SaveLock; checked: boolean }>();
+  const activeConfirmation = useRef<typeof confirmation>(undefined);
+  const cancelConfirmation = () => {
+    activeConfirmation.current = undefined;
+    setConfirmation(undefined);
+  };
+  useEffect(() => {
+    activeConfirmation.current = confirmation;
+    return () => { activeConfirmation.current = undefined; };
+  }, [confirmation]);
+  useEffect(cancelConfirmation, [workspace.saveLocks, workspace.catalogReady, job?.job_id]);
+  const visibleLocks = workspace.saveLocks.filter(lock =>
+    lock.project_id === overview?.project_id || lock.project_id === job?.project_id || lock.job_id === job?.job_id);
   const refreshLocked = runtime.busy || scoreBusy || workspace.busy || workspace.pending ||
     activity.score !== "idle" || !!activity.submitting;
   const disabled = refreshLocked || !workspace.catalogReady;
@@ -206,9 +221,54 @@ export function SubtitleTailView({ workspace, scoreBusy }: { workspace: Subtitle
           <Switch checked={form.autoWrite} disabled={disabled} label="生成后自动写入"
             description="关闭时先查看草稿和预览。"
             onCheckedChange={(next) => set("autoWrite", next)} />
+          {workspace.autoWriteBlocked && <p role="alert" className="mt-2 text-[12px] text-[var(--status-warning)]">
+            所选时间线中有保存结果待人工确认的项目。请先在达芬奇中核对，或取消勾选相关时间线，再为其他集自动写入。
+          </p>}
         </div>
       </StudioGlassCard>}
 
+      {!!visibleLocks.length && <section aria-label="跨任务保存保护" className="space-y-2">
+        <h2 className="text-[14px] font-semibold">保存结果待人工确认 · 相关时间线已暂停写入</h2>
+        <div className="studio-scroll max-h-[320px] space-y-2 overflow-y-auto">
+          {visibleLocks.map(lock => {
+            const sameProject = lock.project_id === overview?.project_id;
+            const original = workspace.liveSaveLocks.includes(lock)
+              ? job?.episodes.find(item => matchesPending(lock, job, item)) : undefined;
+            const label = (id: string) => sameProject && overview.timelines.find(row => row.id === id)?.name;
+            const source = label(lock.source_timeline_id) || original?.timeline_name;
+            const target = label(lock.timeline_id) || original?.result.save_unconfirmed?.timeline_name;
+            const locked = disabled || workspace.writesBlocked;
+            return <div key={lockKey(lock)} data-selectable="true"
+              className="space-y-1 rounded-[16px] border border-[var(--status-warning-border)] bg-[var(--status-warning-bg)] px-3 py-2 text-[12.5px] [overflow-wrap:anywhere]">
+              <p>原工程 {sameProject ? overview.project_name : original && job?.project_name}（ID {lock.project_id}） · {lock.stage === "subtitle" ? "字幕" : "尾帧"} · 原任务 {lock.job_id}</p>
+              <p>源 {source}（ID {lock.source_timeline_id}） → 目标 {target}（ID {lock.timeline_id}）</p>
+              {lock.related_timeline_ids?.map(id => <p key={id}>关联底片 {label(id)}（ID {id}）</p>)}
+              {!original && <p>{lock.message}</p>}
+              {!sameProject && <p>请切回原工程并刷新时间线后核对。</p>}
+              {!original ? <Button size="xs" disabled={refreshLocked || workspace.writesBlocked}
+                onClick={() => workspace.openJob(lock.job_id)}>打开原任务核对</Button> :
+                confirmation?.lock === lock && sameProject ? <div role="group" aria-label="确认解除单条保护"
+                  className="space-y-2" onKeyDown={event => { if (event.key === "Escape") cancelConfirmation(); }}>
+                  <p>仅解除这一条保护，原任务本集将永久终止。此操作不会判定保存成功、重新写入或自动续写。</p>
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={confirmation.checked} disabled={locked}
+                      onChange={event => setConfirmation({ lock, checked: event.currentTarget.checked })} />
+                    我已在达芬奇原工程中核对源时间线、目标时间线和保存状态
+                  </label>
+                  <div className="flex gap-2">
+                    <Button size="xs" autoFocus onClick={cancelConfirmation}>取消</Button>
+                    <Button size="xs" disabled={locked || !confirmation.checked} onClick={() => {
+                      if (locked || !confirmation.checked || activeConfirmation.current !== confirmation) return;
+                      cancelConfirmation();
+                      void workspace.acknowledgeSave(lock, true);
+                    }}>确认终止本集并解除此项保护</Button>
+                  </div>
+                </div> : <Button size="xs" disabled={locked || !sameProject}
+                  onClick={() => setConfirmation({ lock, checked: false })}>人工核对保存状态</Button>}
+            </div>;
+          })}
+        </div>
+      </section>}
       {job && <SubtitleTailResults workspace={workspace} job={job} />}
     </div>
   );
@@ -218,6 +278,10 @@ export function SubtitleTailDock({ workspace, scoreBusy }: { workspace: Subtitle
   const { runtime, activity } = useAppStore();
   const { job, form, busy, pending, stopping, overview, timelines } = workspace;
   const mode = SUBTITLE_MODES.find((option) => option.value === form.mode)?.label;
+  const unconfirmed = job?.episodes.filter(episode => workspace.blockedEpisodes.has(episode.ep_key) && !acknowledged(job, episode)).length;
+  const needsConfirmation = job?.status === "review" && !!unconfirmed;
+  const status = needsConfirmation ? `${unconfirmed} 集待人工确认` : job && (SUBTITLE_STATES[job.status] ?? job.status);
+  const message = needsConfirmation ? "请核对制作结果中标出的时间线，勿重复写入。" : workspace.message;
   const finished = job?.episodes.filter((episode) => ["review", "completed", "failed", "cancelled"].includes(episode.status)).length;
   const start = () => {
     if (!overview || !canStart(workspace, runtime.busy || scoreBusy)) return;
@@ -257,11 +321,11 @@ export function SubtitleTailDock({ workspace, scoreBusy }: { workspace: Subtitle
           <Captions className="size-5 shrink-0 text-[var(--text-secondary)]" />
           <div className="min-w-0">
             <p className="truncate text-[13px] font-medium">
-              {job ? (SUBTITLE_STATES[job.status] ?? job.status) + " · " + finished + "/" + job.episodes.length + " 条时间线"
+              {job ? status + " · " + finished + "/" + job.episodes.length + " 条时间线"
                 : mode + " · 已选 " + timelines.length + " 条时间线"}
             </p>
             <p className="truncate text-[11.5px] text-[var(--text-muted)]">
-              {runtime.busy ? "等待当前剪辑任务结束。" : activity.notice || (scoreBusy ? "等待当前配乐音效任务结束。" : workspace.recovering ? "正在核对运行中的任务…" : workspace.message || (form.autoWrite ? "生成后自动写入达芬奇。" : "生成草稿与预览。"))}
+              {runtime.busy ? "等待当前剪辑任务结束。" : activity.notice || (scoreBusy ? "等待当前配乐音效任务结束。" : workspace.recovering ? "正在核对运行中的任务…" : message || (form.autoWrite ? "生成后自动写入达芬奇。" : "生成草稿与预览。"))}
             </p>
           </div>
         </div>

@@ -145,9 +145,13 @@ class PortableComponentTests(unittest.TestCase):
         base = self.releases / portable.BASELINE.name
         for name in ('autoedit/model-sources.json', *portable.PORTABLE_RUNTIME):
             put(base / name)
-        with mock.patch.object(portable.portable_delta, 'baseline') as verify:
+        put(base / portable.FULL_MANIFEST, b'{}')
+        with self.assertRaisesRegex(ValueError, '历史免安装'):
+            portable.runtime_source(None)
+        with mock.patch.object(portable, 'info', return_value={
+                'sha256': '6ef0ea4c4ae9db729097819bd34d8b84a5a8ca3a0ef85401e9b56c493451f1ca'}) as verify:
             self.assertEqual(portable.runtime_source(None), base)
-            verify.assert_called_once_with(base)
+            verify.assert_called_once_with(base/portable.FULL_MANIFEST)
             self.assertEqual(portable.runtime_source(donor), donor)
 
     def test_full_build_checks_installer_against_provenance_and_startup_module(self):

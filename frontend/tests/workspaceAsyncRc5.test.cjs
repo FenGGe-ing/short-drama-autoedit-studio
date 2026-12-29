@@ -35,6 +35,7 @@ mocks["./taskActivity"] = load("store/taskActivity.ts");
 mocks["./workspaceScript"] = load("store/workspaceScript.ts");
 const app = mocks["./appStore"] = load("store/appStore.tsx");
 const { useScoreWorkspace } = load("store/scoreWorkspace.ts");
+mocks["./subtitleSaveLocks"] = load("store/subtitleSaveLocks.ts");
 const { useSubtitleWorkspace } = load("store/subtitleWorkspace.ts");
 const initial = { preferences: { installation: "old", title: "stored", script: "stored.txt" }, runtime: types.INITIAL_RUNTIME };
 const context = (...ids) => ({ ok: true, busy: false, data: {

@@ -131,6 +131,51 @@ class RetainedPoints(unittest.TestCase):
             entries[0] = replace(u, characters=tuple(chars), atomic_boundaries=(2,)), window, cut, spoken, cues
             self.assertEqual(self.project(entries, report), '好了哎你看' if isolated else '好了你看')
 
+    def test_exact_neighbour_limit_is_independent_of_absolute_clock(self):
+        for start, gap, retained in ((0., .24, True), (4., .24, True), (4., .241, False)):
+            with self.subTest(start=start, gap=gap):
+                point = timeline.Character('哎', start, start, 0, 0)
+                word = timeline.Character('看', start + gap, start + gap + .16, 1, 1)
+                chars, ties, dropped = timeline._attach_untimed((point, word), require_timed_end=True)
+                self.assertEqual(dropped, [] if retained else [point])
+                self.assertEqual(ties, (1,) if retained else ())
+                self.assertEqual(chars[-1], word)
+                if retained:
+                    self.assertEqual((chars[0].start, chars[0].end), (word.start, word.start))
+
+    def test_detached_interjection_snapped_right_still_needs_its_own_voice(self):
+        for case in ('isolated', 'quiet', 'no_anchor_voice', 'stale_previous', 'unselected', 'outside_cut'):
+            with self.subTest(case=case):
+                entries, report, record = self.example()
+                u, window, cut, _, cues = entries[0]
+                islands = [(.1, .6), (1.20, 1.30), (1.4, 1.85)]
+                if case == 'quiet':
+                    islands.pop(1)
+                elif case == 'no_anchor_voice':
+                    islands.pop()
+                elif case == 'stale_previous':
+                    record['spans'][0]['words'][1][3] = 1.15
+                elif case == 'unselected':
+                    record['gaps'][0]['reason'] = 'unselected_continuation'
+                elif case == 'outside_cut':
+                    cut['source_in_s'] = 1.28
+                entries[0] = u, window, cut, islands, cues
+                before = deepcopy(record)
+                self.assertEqual(self.project(entries, report), '好了哎你看' if case == 'isolated' else '好了你看')
+                self.assertEqual(record, before)
+                if case == 'isolated':
+                    point, = report['subtitle_evidence']['display_points']
+                    self.assertEqual((point['raw_points_s'], point['source_seconds']), ([1.24], [1.4, 1.6]))
+                else:
+                    self.assertFalse(report['subtitle_evidence'].get('display_points'))
+                    self.assertEqual(report['subtitle_evidence']['unplaced'][0]['text'], '哎')
+
+    def test_absent_from_selected_words_never_borrows_a_nearby_voice(self):
+        result = self.edit('哎', actual=False, voices=((.4, 1.68), (2.2, 2.32), (2.4, 3.2)))
+        self.assertNotIn('哎', ''.join(row['text'] for row in result.final))
+        self.assertFalse(result.evidence.get('display_points'))
+        self.assertEqual(result.state['lines'][0]['confidence'], 'review')
+
     def test_two_identical_words_with_one_clock_need_a_second_voice_region(self):
         for corroborated in (False, True):
             entries, report, record = self.example()

@@ -158,7 +158,7 @@ def public_resources(files):
 
 
 def public_plan(media, exchange, vc_kit, scratch):
-    files, checks, models = bp.portable_files(br.BASELINE)
+    files, checks, models = bp.portable_files(br.HISTORICAL_PORTABLE)
     vc = vc_files(vc_kit)
     fx = audio_files(media.resolve(strict=True))
     db, count = record_bytes(exchange.resolve(strict=True), scratch)
@@ -181,11 +181,22 @@ def public_plan(media, exchange, vc_kit, scratch):
 def public_application(files, version, effects, *, count=None, notes=''):
     """Apply the same public resource, documentation and verifier layout to both builds."""
     public_resources(files)
+    public_documents(files, version, effects, count=count, notes=notes)
+
+
+def public_documents(files, version, effects, *, count=None, notes=''):
+    """The incremental builder already has sanitized, pinned resource metadata."""
     page = (HERE/'公测使用说明.md').read_text(encoding='utf-8-sig')
     if count is None:
         # A cumulative update must never re-seed or inspect an installed library.
         page = page.replace('公测完整免安装版', '公测免安装版')
         page = page.replace('初始导入 {{records}} 条', '更新保留已导入的')
+        page = page.replace('请勿将本包覆盖到已有工作台或共享同一份使用中的数据。',
+                            '请先备份工作副本，依照增量包中的「使用增量包.txt」进行预检和更新。')
+        # Old release notes may describe the historical public-only upgrade path.
+        notes = re.sub(r'(?m)^\*\*(?:更新|升级)\*\*[^\n]*$', '', notes)
+        page += ('\n本次累计更新起点为 v0.4.0 已合并 v0.4.1-rc.14 累计增量的工作副本，'
+                 '不是同号公测免安装版。原入口已停用，请将快捷方式改为「自动剪辑.exe」。\n')
     else:
         page = page.replace('{{records}}', f'{count:,}')
     page = page.replace('{{version}}', version).replace('{{effects}}', str(effects))
@@ -205,7 +216,7 @@ def stage_public(dest, media, exchange, vc_kit, *, runtime_cache=None):
     dest = dest.resolve()
     if not runtime_cache:
         dest.mkdir(parents=True,exist_ok=False)
-    require(dest.is_dir() and dest not in (br.BASELINE.resolve(), br.SOURCE.resolve()), '请选择新建隔离目录')
+    require(dest.is_dir() and dest not in (br.HISTORICAL_PORTABLE.resolve(), br.SOURCE.resolve()), '请选择新建隔离目录')
     files, checks, models = public_plan(media, exchange, vc_kit, dest.parent)
     wuc_build.add_bridge(files)
     checks[wuc_build.OUTPUT.as_posix()] = br.info(files[wuc_build.OUTPUT])

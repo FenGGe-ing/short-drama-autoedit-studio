@@ -11,7 +11,7 @@ from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_release import (APPLICATION_ESSENTIAL, BASELINE, LAUNCHER, MANIFEST, RELEASES, SOURCE, VOICE_ESSENTIAL,
+from build_release import (APPLICATION_ESSENTIAL, HISTORICAL_PORTABLE as BASELINE, LAUNCHER, MANIFEST, RELEASES, SOURCE, VOICE_ESSENTIAL,
                            application_files, files_at, info, json_bytes)
 from build_ui_update import (VERSION, verify_glass_source,
                              verify_source_hygiene, verify_ui_version)
@@ -57,7 +57,8 @@ def runtime_source(dependencies):
                   and all((p/name).exists() for name in PORTABLE_RUNTIME)]
     preferred = RELEASES / BASELINE.name
     if preferred in candidates:
-        portable_delta.baseline(preferred)
+        if info(preferred/FULL_MANIFEST)['sha256'] != '6ef0ea4c4ae9db729097819bd34d8b84a5a8ca3a0ef85401e9b56c493451f1ca':
+            raise ValueError('历史免安装运行组件来源清单不符。')
         return preferred.resolve()
     if len(candidates) != 1:
         raise ValueError('请用 --dependencies 指定一份完整的本地语音识别和运行组件目录。')

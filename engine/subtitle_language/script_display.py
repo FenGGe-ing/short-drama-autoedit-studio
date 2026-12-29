@@ -136,9 +136,7 @@ def _retained_point(a, b, letters, marks, offset, positions, entries, record):
         return None
     attached = all(k + 1 in u.atomic_boundaries and words[k].start == following.start
                    for k in range(first, anchor))
-    if attached:
-        if not any(start <= points[0] and end >= following.end for start, end in islands):
-            return None
+    if attached and any(start <= points[0] and end >= following.end for start, end in islands):
         # Repeated letters sharing one onset can be ASR echoes. Require a
         # second, separated voice region within this retained response.
         if (text[-1] == following.text and points[-1] == following.start
@@ -146,13 +144,18 @@ def _retained_point(a, b, letters, marks, offset, positions, entries, record):
                             for start, _ in islands)):
             return None
     else:
-        # A detached interjection may have been snapped left. Retain only
-        # a real isolated syllable between two timed words in this same span.
-        if (not first or len(text) != 1 or text not in '哎诶欸喂唉啊嗯哦嘿呀哟'
-                or first not in u.atomic_boundaries or words[first].start != words[first - 1].end
-                or words[first - 1].end <= words[first - 1].start
-                or not any(words[first - 1].end < start <= points[0] < end < following.start
-                           for start, end in islands)):
+        # Nearest-word snapping can go either way. A detached interjection
+        # needs its own island and a separately voiced following word, both
+        # inside this selected span. Never search an unselected take for it.
+        if not first or len(text) != 1 or text not in '哎诶欸喂唉啊嗯哦嘿呀哟' or text == following.text:
+            return None
+        previous = words[first - 1]
+        snapped_left = first in u.atomic_boundaries and words[first].start == previous.end
+        if (not (attached or snapped_left) or previous.end <= previous.start
+                or previous.index + 1 != words[first].index
+                or origin[first - 1] != [previous.index, previous.script_pos, previous.start, previous.end]
+                or not any(previous.end < start <= points[0] < end < following.start for start, end in islands)
+                or not any(points[0] < start <= following.start and end >= following.end for start, end in islands)):
             return None
     return dict(line=u.line, source=cut['path'], text=text, raw_points_s=points, status='review',
                 anchor_text=following.text, anchor_index=following.index,

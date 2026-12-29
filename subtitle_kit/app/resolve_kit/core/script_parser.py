@@ -535,7 +535,7 @@ class _AnchoredGap(NamedTuple):
     clause: tuple[int, int] | None
     script_edge: int
     spoken_edge: int | None
-    whole_line: bool
+    missing_lines: int = 0
 
 
 def _anchored_gaps(
@@ -585,7 +585,7 @@ def _anchored_gaps(
                     or roles[change - 1] == roles[change] or text[edge - 1] == text[edge]):
                 continue
             if l + r >= 8 and _distinct_anchor(first, text, script) and _distinct_anchor(second, text, script):
-                gaps[i] = _AnchoredGap((start, end), rows[change], edge, False)
+                gaps[i] = _AnchoredGap((start, end), rows[change], edge)
         elif (row and row not in joins and rows[row] == c and d < rows[row + 1] and d in ends
               and roles[row] and roles[row - 1] and roles[row] != roles[row - 1]
               and _UNTRANSCRIBED_CALL.fullmatch(script[c:d])):
@@ -594,7 +594,7 @@ def _anchored_gaps(
             l, r = min(10, c - rows[row - 1], left), min(10, rows[row + 1] - d, right)
             if (min(l, r) >= 5 and l + r >= 12 and _distinct_anchor(script[c-l:c], text, script)
                     and _distinct_anchor(script[d:d+r], text, script)):
-                gaps[i] = _AnchoredGap(None, c, a, False)
+                gaps[i] = _AnchoredGap(None, c, a)
         elif (4 <= d - c <= 18 and rows[row] < c < d < rows[row + 1] and roles[row]
               and script[c:d] not in text and len(set(script[c:d])) >= 3
               and bisect_left(ends, c) < bisect_right(ends, d)):
@@ -603,21 +603,81 @@ def _anchored_gaps(
             l, r = min(10, c - rows[row], left), min(10, rows[row + 1] - d, right)
             if (min(l, r) >= 5 and l + r >= 12 and _distinct_anchor(script[c-l:c], text, script)
                     and _distinct_anchor(script[d:d+r], text, script)):
-                gaps[i] = _AnchoredGap((c-l, d+r), c, None, False)
-        elif (4 <= d - c <= 24 and 0 < row < len(roles) - 1
-              and rows[row] == c and rows[row + 1] == d):
-            # A single absent line sandwiched between two confirmed lines can
-            # be reviewed. Ignore episode joins, excerpts and absent scenes.
-            prev, missing, following = roles[row - 1:row + 2]
-            if (row in joins or row + 1 in joins or not prev or not following
-                    or missing not in (prev, following) or script[c:d] in text
-                    or script.find(script[c:d]) != script.rfind(script[c:d])):
+                gaps[i] = _AnchoredGap((c-l, d+r), c, None)
+        elif 2 <= d - c <= 24 and row and rows[row] == c:
+            stop = bisect_left(rows, d)
+            count = stop - row
+            if (stop >= len(roles) or rows[stop] != d or not 1 <= count <= 3
+                    or any(row <= join <= stop for join in joins)):
                 continue
-            l, r = min(10, c - rows[row - 1], left), min(10, rows[row + 2] - d, right)
+            prev, missing, following = roles[row - 1], roles[row], roles[stop]
+            if (not prev or not following or missing not in (prev, following)
+                    or any(role != missing for role in roles[row:stop])
+                    or script[c:d] in text or script.find(script[c:d]) != script.rfind(script[c:d])):
+                continue
+            l, r = min(10, c - rows[row - 1], left), min(10, rows[stop + 1] - d, right)
+            # A short reply or a run of missing lines needs stronger flanks.
+            # It is review-only: never derive a speaker turn from an absent run.
+            review_only = count > 1 or d - c < 4
+            if review_only:
+                absent = [script[rows[j]:rows[j + 1]] for j in range(row, stop)]
+                if min(l, r) < 8 or any(len(set(line)) < 2 or line in text
+                                        or script.find(line) != script.rfind(line) for line in absent):
+                    continue
             if (min(l, r) >= 6 and l + r >= 14 and _distinct_anchor(script[c-l:c], text, script)
                     and _distinct_anchor(script[d:d+r], text, script)):
-                gaps[i] = _AnchoredGap((c, d), c, a if prev != following else None, True)
+                turn = a if not review_only and prev != following else None
+                gaps[i] = _AnchoredGap((c, d), c, turn, count)
     return gaps
+
+
+def _row_gap_shifts(script, rows, ops, i, *, flank):
+    """Equivalent whole-row insertions across a repeated prefix or suffix."""
+    tag, _, _, c, d = ops[i]
+    if tag != "insert":
+        return []
+    left, right = _adjacent_matches(ops, i)
+    choices = []
+    # A competing whole-row placement is negative speaker evidence even
+    # when the gap is too long or too ambiguous for a missing-line review.
+    for step in range(flank - left, right - flank + 1):
+        if not step or c + step not in rows or d + step not in rows:
+            continue
+        lo, hi = sorted((0, step))
+        if script[c + lo:c + hi] == script[d + lo:d + hi]:
+            choices.append(step)
+    return choices
+
+
+def _review_line_gaps(lines, text, script, ends, ops):
+    """Accept each equivalent placement independently, only for review."""
+    gaps = _anchored_gaps(lines, text, script, ends, ops)
+    if not any(getattr(lines, "speakers", ())):
+        return ops, gaps
+    rows = set(accumulate(len(clean_subtitle_text(line)) for line in lines))
+    revised = list(ops)
+    for i, (tag, a, b, c, d) in enumerate(ops):
+        if tag != "insert" or i in gaps or (c in rows and d in rows):
+            continue
+        left, right = _adjacent_matches(revised, i)
+        # Terminal repeats can invalidate a speaker, but cannot invent a
+        # second flank to substantiate a positive missing-line review.
+        if not left or not right:
+            continue
+        choices = _row_gap_shifts(script, rows, revised, i, flank=8)
+        if len(choices) != 1:
+            continue
+        step, = choices
+        candidate = revised.copy()
+        candidate[i - 1] = ("equal", a - left, a + step, c - left, c + step)
+        candidate[i] = ("insert", a + step, b + step, c + step, d + step)
+        candidate[i + 1] = ("equal", b + step, b + right, d + step, d + right)
+        confirmed = _anchored_gaps(lines, text, script, ends, candidate)
+        # Consecutive edits share an equal block. Preserve prior valid anchors,
+        # but never discard an unrelated valid hint because this one is weak.
+        if i in confirmed and confirmed[i].missing_lines and gaps.keys() <= confirmed.keys():
+            revised, gaps = candidate, confirmed
+    return revised, gaps
 
 
 def _cue_script_spans(cue_ends: Sequence[int], opcodes: Sequence[tuple]) -> list[tuple[int, int]]:
@@ -692,8 +752,10 @@ def _compare_dialogue(
         None, [ch.casefold() for ch in original], [ch.casefold() for ch in script], autojunk=False
     )
     opcodes = matcher.get_opcodes()
+    gaps = {}
+    if cue_ends and not correct:
+        opcodes, gaps = _review_line_gaps(script_lines, original, script, phrase_ends, opcodes)
     cue_spans = _cue_script_spans(cue_ends, opcodes) if cue_ends else []
-    gaps = _anchored_gaps(script_lines, original, script, phrase_ends, opcodes) if cue_ends else {}
     terms = {clean_subtitle_text(term) for term in hotwords}
     inferred_terms = _inferred_hotwords(terms) - terms
     script_ranges = _hotword_ranges(script, terms)
@@ -746,8 +808,10 @@ def _compare_dialogue(
             gap = gaps[index]
             if gap.clause is None:
                 continue
-            if gap.whole_line:
-                difference.update(missing_line=True, reason="剧本有一整行未在相邻字幕中找到，请试听核对")
+            if gap.missing_lines:
+                extent = "一整行" if gap.missing_lines == 1 else f"连续{gap.missing_lines}行"
+                difference.update(missing_line=True, missing_line_count=gap.missing_lines,
+                                  reason=f"剧本有{extent}未在相邻字幕中找到，请试听核对")
             differences.extend(_cue_differences(difference, opcodes[index], gap.clause, script, cue_ends, cue_spans))
         elif (clause := _review_clause(phrase_ends, opcodes, index)) is not None:
             differences.extend(_cue_differences(difference, opcodes[index], clause, script, cue_ends, cue_spans))

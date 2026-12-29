@@ -8,6 +8,7 @@ import math
 import re
 from pathlib import Path
 import shutil
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -19,7 +20,7 @@ from .core.pipeline_combo import plan_subtitled_endframe
 from .core.pipeline_endframe import execute_endframe, plan_endframe
 from .core.pipeline_subtitles import _GENERATED_CUE_SOURCES, refresh_script_references, subtitle_has_error
 from .core.reference_context import episode_lines
-from .core.resolve_bridge import ResolveBridge, ResolveConnectionError
+from .core.resolve_bridge import ResolveBridge, ResolveConnectionError, SaveUnconfirmed
 from .core.script_parser import SCRIPT_REFERENCE_VERSION, parse_script_text
 from .core.timeline_capture import image_digest
 from .store import KitStore
@@ -370,17 +371,24 @@ class KitService:
         with self._gate:
             if self._closing:
                 raise KitError(503, "SERVICE_CLOSING", "服务正在退出。")
+            blocked = self.check_submission(params['project_id'], [tl['id'] for tl in timelines])
             job_id = self.store.create_job(kind, mode, params)
             if llm is not None:
                 self._llm_sessions[job_id] = llm
             keys: set[str] = set()
+            scheduled = []
             for index, tl in enumerate(timelines, 1):
                 key = str(tl.get("episode") or tl.get("episode_guess") or index)
                 while key in keys:
                     key = f"{key}_{index}"
                 keys.add(key)
+                if lock := blocked.get(tl['id']):
+                    self.store.upsert_episode(job_id, key, tl['id'], tl['name'], 'failed', fps=tl['fps'],
+                                              error='未调度此集。' + lock['message'])
+                    continue
+                scheduled.append(key)
                 self.store.upsert_episode(job_id, key, tl["id"], tl["name"], "queued", fps=tl["fps"])
-            self._schedule(job_id, list(keys), "prepare", llm=llm)
+            self._schedule(job_id, scheduled, "prepare", llm=llm)
             return self.get_job(job_id)
 
     def _job(self, job_id: str) -> dict[str, Any]:
@@ -395,9 +403,64 @@ class KitService:
                 return episode
         raise KitError(404, "EPISODE_NOT_FOUND", "无法找到任务中的这一集。")
 
+    def save_unconfirmed_locks(self) -> list[dict[str, Any]]:
+        try:
+            locks = self.store.save_unconfirmed_locks()
+            if not isinstance(locks, list):
+                raise ValueError('缺少待确认记录列表')
+            return locks
+        except (sqlite3.Error, ValueError) as exc:
+            raise KitError(409, 'SAVE_LOCKS_UNAVAILABLE', '无法核实保存待确认记录，请检查任务库后刷新。') from exc
+
+    @staticmethod
+    def _write_lock(locks, project_id, source, *targets):
+        if not all(isinstance(value, str) and value.strip() for value in (project_id, source)):
+            raise KitError(409, 'MISSING_IDENTITY', '缺少工程或源时间线标识，无法核实写入安全。')
+        ids = {source, *(uid for uid in targets if uid)}
+        return next((lock for lock in locks if lock['project_id'] == project_id and
+                     (lock['source_timeline_id'] in ids or lock['timeline_id'] in ids
+                      or not ids.isdisjoint(lock.get('related_timeline_ids', ())))), None)
+
+    @classmethod
+    def _episode_lock(cls, locks, project_id, episode, owned=None):
+        result, plan = episode['result'], episode['plan']
+        return cls._write_lock(locks, project_id, episode['timeline_id'], owned,
+                               (result.get('subtitle') or {}).get('timeline_id'),
+                               (result.get('endframe') or {}).get('timeline_id'),
+                               (plan.get('endframe') or {}).get('timeline_id'), plan.get('previous_endframe_id'))
+
+    def check_submission(self, project_id, selected):
+        locks = self.save_unconfirmed_locks()
+        blocked = {uid: lock for uid in selected if (lock := self._write_lock(locks, project_id, uid))}
+        if blocked and len(blocked) == len(set(selected)):
+            raise KitError(409, 'SAVE_UNCONFIRMED', next(iter(blocked.values()))['message'])
+        return blocked
+
+    def acknowledge_save(self, payload: dict[str, Any]) -> dict[str, Any]:
+        fields = KitStore.SAVE_IDENTITY
+        if (not isinstance(payload, dict) or payload.get('confirmed') is not True
+                or payload.get('stage') not in ('subtitle', 'endframe')
+                or any(not isinstance(payload.get(k), str) or not payload[k].strip() for k in fields)):
+            raise KitError(422, 'INVALID_ACK', '请回原工程核对源时间线、目标时间线及保存状态，再明确确认。')
+        identity = {field: payload[field] for field in fields}
+
+        def check_project():
+            if self.bridge.current_project_id() != identity['project_id']:
+                raise KitError(409, 'PROJECT_CHANGED', '请回到任务原工程核对后再确认。')
+
+        with self._gate:
+            if self._closing or self._active:
+                raise KitError(409, 'JOB_RUNNING', '请等当前工作区任务结束再核对。')
+            check_project()
+            if not self.store.acknowledge_save(identity, check_project):
+                raise KitError(409, 'STALE_ACK', '记录已变化、不能唯一匹配或工作区正忙，请刷新后重新核对。')
+            return self.get_job(identity['job_id'])
+
     def get_job(self, job_id: str) -> dict[str, Any]:
         job = self._job(job_id)
         params = job.pop("params")
+        job['project_id'] = params.get('project_id')
+        locks = job['save_unconfirmed_locks'] = self.save_unconfirmed_locks()
         job["project_name"] = params.get("project_name")
         job["profile_name"] = params.get("profile", {}).get("name")
         for episode in job["episodes"]:
@@ -416,8 +479,9 @@ class KitService:
                     key: value for key, value in tail.get("frame_probe", {}).items() if key != "thumbnail_path"
                 }
                 public_tail["thumbnail_ready"] = bool(tail.get("frame_probe", {}).get("thumbnail_path"))
-            episode.update(self._subtitle_status(episode))
-            episode["can_retry_endframe"] = self._can_retry_endframe(job["kind"], episode)
+            locked = not job['project_id'] or bool(self._episode_lock(locks, job['project_id'], episode))
+            episode.update(self._subtitle_status(episode, locked=locked))
+            episode['can_retry_endframe'] = not locked and self._can_retry_endframe(job['kind'], episode)
             episode["plan"] = {
                 "subtitle": {key: prepared[key] for key in ("timeline", "warnings", "script_review") if key in prepared},
                 "endframe": public_tail,
@@ -425,7 +489,8 @@ class KitService:
         return job
 
     def list_jobs(self, limit: int = 30) -> dict[str, Any]:
-        return {"jobs": self.store.list_jobs(max(1, min(int(limit), 100)))}
+        return {"jobs": self.store.list_jobs(max(1, min(int(limit), 100))),
+                "save_unconfirmed_locks": self.save_unconfirmed_locks()}
 
     def delete_jobs(self, job_ids: list[str]) -> dict[str, Any]:
         if not isinstance(job_ids, list) or not 1 <= len(job_ids) <= 100 or any(
@@ -438,7 +503,7 @@ class KitService:
             if not blocked:
                 deleted, blocked = self.store.delete_jobs(ids, _ACTIVE)
             if blocked:
-                raise KitError(409, "JOB_RUNNING", "所选任务中有任务正在处理，请等待结束后再删除。", {"job_ids": blocked})
+                raise KitError(409, "JOB_PROTECTED", "任务正在处理或含保存核对证据，不能删除。", {"job_ids": blocked})
             for job_id in deleted:
                 self._llm_sessions.pop(job_id, None)
         return {"deleted_job_ids": deleted}
@@ -473,6 +538,14 @@ class KitService:
             cues=cues if cues is not None else published_cues, output=output,
         )
         episode.pop("_publication", None)
+        if published is not None and result.get("restore_warning"):
+            # The durable warning lives on result.subtitle / result.endframe
+            # above. Failure to post this transient hint must not invite a retry.
+            try:
+                self._event(job_id, "progress", ep_key=episode["ep_key"], stage="restore_warning",
+                            message=result["restore_warning"])
+            except (OSError, sqlite3.Error):
+                pass
         self._event(
             job_id, "episode", ep_key=episode["ep_key"], timeline_name=episode["timeline_name"],
             status=status, error=episode.get("error"),
@@ -500,10 +573,11 @@ class KitService:
         return prepared
 
     @staticmethod
-    def _subtitle_status(episode: dict[str, Any]) -> dict[str, Any]:
+    def _subtitle_status(episode: dict[str, Any], *, locked: bool = False) -> dict[str, Any]:
         plan, audit = episode["plan"], episode["audit"]
         writeback = plan.get("subtitle_writeback", {})
-        editable = bool(plan.get("subtitle")) and episode["status"] in {"review", "completed"}
+        editable = (not locked and bool(plan.get("subtitle")) and episode["status"] in {"review", "completed"}
+                    and not episode["result"].get("save_unconfirmed") and not episode['result'].get('save_acknowledged'))
         pending = writeback.get("pending_changes", False)
         blocked = writeback.get("blocked_error_cues", 0)
         writable = 0 if blocked else writeback.get("writable_cues")
@@ -566,6 +640,7 @@ class KitService:
                     cue["writeback_status"] = "written"
                 else:
                     cue["writeback_status"] = "skipped_error" if subtitle_has_error(cue) else "pending"
+            locked = bool(self._episode_lock(self.save_unconfirmed_locks(), params['project_id'], episode))
             return {
                 "job_id": job_id, "ep_key": str(ep_key), "fps": episode["fps"],
                 "start_frame": 0, "end_frame": timeline["end_frame"] - timeline["start_frame"],
@@ -576,7 +651,7 @@ class KitService:
                     "gap_snap_sec": subtitle.gap_snap_sec,
                 },
                 "hotwords": params.get("hotwords", []),
-                "cues": cues, "audit": episode["audit"], **self._subtitle_status(episode),
+                "cues": cues, "audit": episode["audit"], **self._subtitle_status(episode, locked=locked),
             }
 
     def _refresh_script_audit(self, episode: dict, params: dict, cues: list[dict]) -> None:
@@ -624,6 +699,7 @@ class KitService:
             job = self._job(job_id)
             episode = self._episode(job_id, ep_key)
             self._require_idle(job)
+            self._require_write_allowed(job['params']['project_id'], episode)
             if not self._subtitle_status(episode)["can_edit_subtitle"]:
                 raise KitError(409, "SUBTITLE_NOT_EDITABLE", "当前字幕结果不可编辑。")
             revision = payload.get("revision")
@@ -707,6 +783,7 @@ class KitService:
             job = self._job(job_id)
             episode = self._episode(job_id, ep_key)
             self._require_idle(job)
+            self._require_write_allowed(job['params']['project_id'], episode)
             if episode["status"] != "review" or not episode["plan"].get("endframe"):
                 raise KitError(409, "ENDFRAME_NOT_EDITABLE", "这一集的尾帧预览尚不可调整。")
             try:
@@ -718,6 +795,14 @@ class KitService:
                 self._set_episode(job_id, episode, "review", error=str(exc))
                 raise KitError(409, "ENDFRAME_CAPTURE_FAILED", str(exc)) from exc
             return self.get_job(job_id)
+
+    def _require_write_allowed(self, project_id: str, episode: dict[str, Any], owned=None) -> None:
+        if episode['result'].get('save_acknowledged'):
+            raise KitError(409, 'SAVE_ACKNOWLEDGED', '该集已由用户核对并终止，不能续写。')
+        pending = episode['result'].get('save_unconfirmed') or self._episode_lock(
+            self.save_unconfirmed_locks(), project_id, episode, owned)
+        if pending:
+            raise KitError(409, 'SAVE_UNCONFIRMED', pending['message'])
 
     def _require_idle(self, job: dict[str, Any]) -> None:
         if job["job_id"] in self._active or job["status"] in _ACTIVE:
@@ -731,8 +816,14 @@ class KitService:
             if stage not in (None, "subtitle", "endframe"):
                 raise KitError(422, "INVALID_COMMIT_STAGE", "请选择写回字幕或尾帧。")
 
+            locks = self.save_unconfirmed_locks()
+            project_id = job['params']['project_id']
+
+            def available(ep):
+                return not (ep['result'].get('save_acknowledged') or self._episode_lock(locks, project_id, ep))
+
             def can_commit(ep: dict[str, Any]) -> bool:
-                if ep["plan"].get("subtitle_writeback", {}).get("blocked_error_cues"):
+                if not available(ep) or ep["plan"].get("subtitle_writeback", {}).get("blocked_error_cues"):
                     return False
                 subtitles = job["kind"] != "endframe" and self._subtitle_status(ep)["can_commit_subtitle"]
                 tail = job["kind"] != "subtitles" and ep["status"] == "review" and not ep["result"].get("endframe") and (
@@ -749,7 +840,11 @@ class KitService:
                 if job["status"] == "completed":
                     return self.get_job(job_id)
                 raise KitError(409, "NOTHING_TO_COMMIT", "当前没有等待写回的集数。")
-            episodes = [self._episode(job_id, str(key)) for key in dict.fromkeys(keys)]
+            selected = [self._episode(job_id, str(key)) for key in dict.fromkeys(keys)]
+            episodes = [episode for episode in selected if available(episode)]
+            if not episodes:
+                self._require_write_allowed(project_id, selected[0])
+                raise KitError(409, 'STALE_SAVE_LOCKS', '待确认状态已变化，请刷新后再提交。')
             if any(ep["status"] not in {"review", "completed"} for ep in episodes):
                 raise KitError(409, "NOTHING_TO_COMMIT", "所选集数中有草稿尚未准备好。")
             conflict = payload.get("overwrite_policy")
@@ -777,7 +872,9 @@ class KitService:
 
     @staticmethod
     def _can_retry_endframe(kind: str, episode: dict[str, Any]) -> bool:
-        if episode["status"] not in {"review", "failed", "cancelled"} or episode["result"].get("endframe"):
+        if (episode["result"].get("save_unconfirmed") or episode['result'].get('save_acknowledged')
+                or episode["result"].get("endframe")
+                or episode["status"] not in {"review", "failed", "cancelled"}):
             return False
         if kind != "endframe" and not (kind == "pipeline" and episode["result"].get("subtitle")):
             return False
@@ -794,6 +891,7 @@ class KitService:
             job = self._job(job_id)
             episode = self._episode(job_id, ep_key)
             self._require_idle(job)
+            self._require_write_allowed(job['params']['project_id'], episode)
             if self._can_retry_endframe(job["kind"], episode):
                 self._set_episode(job_id, episode, "queued")
                 self._schedule(job_id, [episode["ep_key"]], "retry_endframe", continue_endframe=True)
@@ -832,12 +930,18 @@ class KitService:
         try:
             job = self._job(job_id)
             self._set_status(job_id, "running" if task == "prepare" else "committing")
+            seen = set()
             for episode in job["episodes"]:
-                if episode["ep_key"] not in selected:
+                if (episode["ep_key"] not in selected or episode["result"].get("save_unconfirmed")
+                        or episode['result'].get('save_acknowledged')):
                     continue
                 started = time.perf_counter()
                 try:
                     self._checkpoint(cancel)
+                    self._require_write_allowed(job['params']['project_id'], episode)
+                    if episode['timeline_id'] in seen:
+                        raise KitError(409, 'DUPLICATE_SOURCE', '本批已处理相同源时间线，已跳过重复项。')
+                    seen.add(episode['timeline_id'])
                     if self.bridge.current_project_id() != job["params"]["project_id"]:
                         raise ResolveConnectionError("请打开发起任务时使用的 Resolve 工程后再继续。")
                     if task == "prepare":
@@ -872,22 +976,9 @@ class KitService:
                 self._active.pop(job_id, None)
 
     def _settle(self, job_id: str) -> None:
-        episodes = self.store.get_episodes(job_id)
-        counts = {status: sum(e["status"] == status for e in episodes) for status in ("completed", "review", "failed", "cancelled")}
-        if counts["review"]:
-            state = "review"
-        elif counts["failed"] or not episodes:
-            state = "failed"
-        elif counts["cancelled"]:
-            state = "cancelled"
-        else:
-            state = "completed"
+        state, report = KitStore.job_outcome(self.store.get_episodes(job_id))
+        if state == 'completed':
             self._llm_sessions.pop(job_id, None)
-        report = {
-            **counts, "total": len(episodes),
-            "error_count": sum(ep["audit"].get("error_count", 0) for ep in episodes),
-            "warn_count": sum(ep["audit"].get("warn_count", 0) for ep in episodes),
-        }
         self._set_status(job_id, state, summary=report)
 
     def _prepare_episode(
@@ -981,18 +1072,41 @@ class KitService:
             except (KitError, ResolveConnectionError, OSError) as exc:
                 self._event(job_id, "progress", ep_key=episode["ep_key"], message=f"旧尾帧预览未能清理。{exc}")
 
+    def _hold_for_confirmation(
+        self, job_id: str, episode: dict[str, Any], kind: str, exc: SaveUnconfirmed,
+        *, input_id: str | None = None,
+    ) -> None:
+        # One uncertain output, one acknowledgement. Keep the confirmed earlier
+        # stage and guard the actual tail input even when it differs from the source.
+        pending = {
+            "stage": kind, "timeline_id": exc.timeline_id,
+            "timeline_name": exc.timeline_name, "message": str(exc),
+        }
+        if input_id and input_id not in (episode['timeline_id'], exc.timeline_id):
+            pending['related_timeline_ids'] = [input_id]
+        episode['result']['save_unconfirmed'] = pending
+        self._set_episode(job_id, episode, "review", error=str(exc))
+
     def _commit_episode(
         self, job: dict[str, Any], episode: dict[str, Any], force: bool,
         conflict: str | None, cancel: threading.Event, continue_endframe: bool,
         *, stage: str | None, retry_endframe: bool,
     ) -> None:
         job_id = job["job_id"]
+        if episode["result"].get("save_unconfirmed") or episode['result'].get('save_acknowledged'):
+            return
+        self._require_write_allowed(job['params']['project_id'], episode)
+
         self._set_episode(job_id, episode, "committing")
         subtitle_published = False
         had_subtitle = bool(episode["result"].get("subtitle"))
         pending = episode["plan"].get("subtitle_writeback", {}).get("pending_changes")
         if job["kind"] != "endframe" and stage != "endframe" and (not had_subtitle or pending):
-            subtitle_published = self._commit_subtitle(job, episode, conflict)
+            try:
+                subtitle_published = self._commit_subtitle(job, episode, conflict)
+            except SaveUnconfirmed as exc:
+                self._hold_for_confirmation(job_id, episode, "subtitle", exc)
+                return
             if not subtitle_published:
                 return
         if job["kind"] != "subtitles" and not episode["result"].get("endframe"):
@@ -1027,6 +1141,7 @@ class KitService:
             policy = conflict or ("archive_owned" if previous else params.get("overwrite_policy") or "refuse")
             self._event(job_id, "progress", ep_key=episode["ep_key"], stage="subtitle_commit", message="写入并回读可用字幕。")
             with self.bridge.project_scope(project_id):
+                self._require_write_allowed(project_id, episode, owned)
                 result = self.subtitles.commit(
                     self._prepared(episode), cues, profile=profile, owned_tl_id=owned,
                     conflict_policy=policy,
@@ -1095,8 +1210,16 @@ class KitService:
             owned = self.store.owned_output(project_id, episode["timeline_id"], "endframe", plan["final_name"])
         if capture := plan.get("timeline_capture"):
             plan = {**plan, "timeline_capture": {**capture, "path": str(self._data_path(capture["path"]))}}
-        with self.bridge.project_scope(project_id):
-            result = execute_endframe(self.bridge, plan, conflict_policy=policy, owned_tl_id=owned)
+        if plan.get('project_id', project_id) != project_id:
+            raise KitError(409, 'PROJECT_CHANGED', '尾帧底片与任务不属于同一工程，请重新核对。')
+        input_id = plan.get('timeline_id')
+        try:
+            with self.bridge.project_scope(project_id):
+                self._require_write_allowed(project_id, episode, owned)
+                result = execute_endframe(self.bridge, plan, conflict_policy=policy, owned_tl_id=owned)
+        except SaveUnconfirmed as exc:
+            self._hold_for_confirmation(job_id, episode, 'endframe', exc, input_id=input_id)
+            return
         episode["result"]["endframe"] = result
         episode["plan"].pop("previous_endframe_id", None)
         episode["plan"].pop("endframe_failure", None)

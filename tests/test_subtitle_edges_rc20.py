@@ -52,6 +52,48 @@ class ContinuousCuts(unittest.TestCase):
         self.wave["speech_db"][107] = self.wave["full_db"][107] = -38.0
         self.check(27)
 
+    def test_two_frame_evidence_with_one_frame_of_reading_margin(self):
+        self.wave["speech_db"][107] = self.wave["full_db"][107] = -38.0
+        self.cues[1]["end_frame"] = 39
+        self.check(26)
+        self.check(26)
+        self.assertEqual(self.cues[1]["end_frame"] - self.cues[1]["start_frame"], 13)
+
+    def test_decimal_word_duration_at_threshold_is_not_lost_to_subtraction(self):
+        # 1.02 - .72 is slightly larger than .30 in binary floating point.
+        self.tokens[5]["start_sec"] = .72
+        self.tokens[4]["end_sec"] = .72
+        self.check(26)
+        self.setUp()
+        self.tokens[5]["start_sec"] = .719
+        self.check()
+
+    def test_short_group_requires_shared_context_and_dual_band_recovery(self):
+        for case in ("strong", "flat", "gap", "turn", "manual", "dispute", "punctuation", "start"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.cues[0].update(text="起来", start_frame=12)
+                self.cues.insert(0, dict(text="等太阳升", start_frame=0, end_frame=12, source="script"))
+                if case != "flat":
+                    self.wave["speech_db"][107] = self.wave["full_db"][107] = -38.0
+                if case == "manual":
+                    self.cues[0]["source"] = "manual"
+                elif case == "gap":
+                    self.cues[0]["end_frame"] = 11
+                elif case == "dispute":
+                    self.cues[0]["_script_issues"] = [{"code": "WARN_TIMING_UNCERTAIN"}]
+                elif case == "punctuation":
+                    self.lines = ["等太阳升，起来我们就出发"]
+                elif case == "start":
+                    self.tokens = self.tokens[4:]
+                    self.cues.pop(0)
+                protected = {4} if case == "turn" else set()
+                sub._retime_joined_cues(self.cues, self.tokens, self.wave, 25, 12, self.lines, protected)
+                expected = 27 if case == "strong" else 25
+                self.assertEqual(self.cues[-2]["end_frame"], expected)
+                self.assertEqual(self.cues[-1]["start_frame"], expected)
+                self.assertEqual(self.cues[-2]["start_frame"], 12)
+
     def test_one_bin_needs_independent_voiced_pulse(self):
         self.tokens[5]["end_sec"] = self.tokens[6]["start_sec"] = 1.01
         self.check()

@@ -20,22 +20,13 @@ else:
     from library_audio import PCM_ALGORITHM, analyze_audio
 
 
-def _reference():
-    try:
-        if __package__:
-            from .library_reference import load_reference
-        else:
-            from library_reference import load_reference
-        return load_reference()
-    except (ImportError, OSError, ValueError):
-        return {}
-
-
 def _active_reference(db, data_dir):
-    """A portable cache speeds up matching only while the matching import exists."""
+    """Only the data-directory cache backed by active imports can supply aliases."""
     path = Path(data_dir) / store.IMPORT_CACHE
-    if not path.is_file():
-        return _reference()
+    if db is None or not path.is_file():
+        # Cumulative updates deliberately leave the retired engine catalogue on
+        # disk, including local edits. Its existence is not an active import.
+        return {}
     hints = dict(db.execute("SELECT sha,kind FROM imported WHERE source='reference'"))
     if not hints or path.is_symlink() or path.stat().st_nlink != 1:
         return {}
@@ -127,6 +118,10 @@ class _Checkpoint:
                     continue
                 sha = record[3]
                 pcm, ref, *_ = self.known[sha]
+                # Incremental scans can retain sibling rows from an older
+                # catalogue. Never probe them as part of the current import.
+                if ref and sha not in self.reference:
+                    continue
                 if not ref:
                     unmatched[sha] = pcm
                 elif pcm:
